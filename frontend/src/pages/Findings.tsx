@@ -2,21 +2,24 @@ import { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
-import { RefreshCw, AlertTriangle, CheckCircle2, TrendingUp } from 'lucide-react';
+import { RefreshCw, AlertTriangle, AlertCircle, CheckCircle2, TrendingUp } from 'lucide-react';
 import { api } from '../lib/api';
 
 export function Findings() {
   const [data, setData] = useState<{ category: string; count: number }[] | null>(null);
   const [days, setDays] = useState(7);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const loadData = async (selectedDays = days) => {
     setLoading(true);
+    setError(null);
     try {
       const stats = await api.getFindingsStats(selectedDays);
       setData(stats);
     } catch (err) {
       console.error('Failed to load findings stats', err);
+      setError(err instanceof Error ? err.message : 'Failed to load findings analytics.');
     } finally {
       setLoading(false);
     }
@@ -53,10 +56,20 @@ export function Findings() {
           </Button>
         </div>
       </div>
-      
+
+      {error && (
+        <div className="flex items-center gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span className="flex-1">{error}</span>
+          <Button variant="outline" size="sm" onClick={() => loadData(days)}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       {loading && !data ? (
         <div className="p-12 text-center text-muted-foreground">Loading findings analytics...</div>
-      ) : (
+      ) : error && !data ? null : (
         <div className="grid gap-4 md:grid-cols-2">
           {/* Chart */}
           <Card className="col-span-1">

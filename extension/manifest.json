@@ -29,13 +29,30 @@
       ],
       "js": ["src/content.ts"],
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "*://*.chatgpt.com/*",
+        "*://chatgpt.com/*",
+        "*://*.openai.com/*",
+        "*://chat.openai.com/*",
+        "*://*.claude.ai/*",
+        "*://claude.ai/*",
+        "*://gemini.google.com/*",
+        "*://*.gemini.google.com/*",
+        "*://copilot.microsoft.com/*",
+        "*://*.copilot.microsoft.com/*",
+        "*://*.bing.com/*",
+        "*://*.perplexity.ai/*",
+        "*://perplexity.ai/*"
+      ],
+      "js": ["src/page-world.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
   "permissions": [
-    "activeTab",
-    "scripting",
-    "storage",
-    "webRequest"
+    "storage"
   ],
   "host_permissions": [
     "*://*.chatgpt.com/*",
@@ -51,7 +68,8 @@
     "*://*.bing.com/*",
     "*://*.perplexity.ai/*",
     "*://perplexity.ai/*",
-    "http://127.0.0.1:8000/*"
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
   ]
 }
 

@@ -6,24 +6,28 @@ services:
     image: eaisg-backend:latest
     restart: always
     environment:
-      - DATABASE_URL=postgresql://postgres:secure_password@db:5432/eaisg
-      - REDIS_URL=redis://redis:6379/0
-      - ENVIRONMENT=production
+      - DATABASE_URL=postgresql://postgres:eaisg_dev_password@db:5432/eaisg
+      - ENVIRONMENT=development
+      - AUTO_CREATE_TABLES=true
+      - CORS_ORIGINS=http://localhost,http://localhost:5173
+      - CLAMAV_HOST=clamav
+      - CLAMAV_PORT=3310
+      - FAIL_OPEN_ON_SCANNER_DOWN=false
       # - OPENAI_API_KEY=${OPENAI_API_KEY}
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
-      redis:
-        condition: service_healthy
+      clamav:
+        condition: service_started
 
   db:
     image: postgres:15
     restart: always
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: secure_password
+      POSTGRES_PASSWORD: eaisg_dev_password
       POSTGRES_DB: eaisg
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -35,24 +39,16 @@ services:
       timeout: 5s
       retries: 5
 
-  redis:
-    image: redis:7
+  clamav:
+    image: clamav/clamav:stable
     restart: always
-    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
     volumes:
-      - redisdata:/data
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+      - clamavdata:/var/lib/clamav
 
   frontend:
     build:
-      context: ../frontend
-      dockerfile: ../docker/Dockerfile.frontend
+      context: ..
+      dockerfile: docker/Dockerfile.frontend
     image: eaisg-frontend:latest
     restart: always
     ports:
@@ -62,4 +58,4 @@ services:
 
 volumes:
   pgdata:
-  redisdata:
+  clamavdata:

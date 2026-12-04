@@ -1,8 +1,14 @@
+import logging
 from typing import Dict, Any, Optional, Tuple
+
 from sqlalchemy.orm import Session
+
 from database.models import AIDestination
+
 from .adapters.base import ProviderAdapter
 from .adapters.dummy import DummyAdapter
+
+logger = logging.getLogger(__name__)
 
 class RoutingManager:
     """
@@ -39,24 +45,37 @@ class RoutingManager:
         current_dest_id = destination_id
         
         while current_dest_id:
-            destination = self.db.query(AIDestination).filter(AIDestination.id == current_dest_id).first()
+            destination = (
+                self.db.query(AIDestination)
+                .filter(AIDestination.id == current_dest_id)
+                .first()
+            )
             if not destination:
                 raise ValueError(f"Destination {current_dest_id} not found.")
 
             adapter = self._get_adapter(destination)
-            
+
             if adapter.health_check():
                 try:
                     response = adapter.generate(prompt)
                     return response, current_dest_id
-                except Exception as e:
-                    # Log exception here in production
-                    print(f"Error generating from {destination.name}: {e}")
-                    pass # Try fallback
+                except Exception as exc:
+                    # Never include the prompt or exception text in the response.
+                    logger.error(
+                        "Provider %s failed to generate a response: %s",
+                        destination.name,
+                        type(exc).__name__,
+                    )
             else:
-                print(f"Provider {destination.name} is unhealthy. Attempting fallback...")
+                logger.warning(
+                    "Provider %s is unhealthy. Attempting fallback...",
+                    destination.name,
+                )
 
             # Follow the fallback chain
             current_dest_id = destination.fallback_destination_id
-            
-        raise RuntimeError(f"All destinations in the fallback chain failed for initial destination {destination_id}.")
+
+        raise RuntimeError(
+            "All destinations in the fallback chain failed for initial "
+            f"destination {destination_id}."
+        )

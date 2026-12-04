@@ -19,6 +19,7 @@ import {
   ChevronRight,
   AlertTriangle,
   Bot,
+  Clock,
 } from 'lucide-react';
 import { PolicyViolationsCard } from '../components/PolicyViolationsCard';
 
@@ -91,6 +92,7 @@ function ActionBadge({ action }: { action: string }) {
     SANITIZE: { variant: 'default', icon: <ShieldAlert className="w-3 h-3 mr-1" />, className: 'bg-amber-500 hover:bg-amber-600 text-white' },
     ALLOW: { variant: 'outline', icon: <ShieldCheck className="w-3 h-3 mr-1" />, className: 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600' },
     WARN: { variant: 'secondary', icon: <AlertTriangle className="w-3 h-3 mr-1" />, className: 'bg-yellow-500 hover:bg-yellow-600 text-black' },
+    APPROVAL_PENDING: { variant: 'secondary', icon: <Clock className="w-3 h-3 mr-1" />, className: 'bg-sky-600 hover:bg-sky-700 text-white' },
     FAILED: { variant: 'destructive', icon: <ShieldX className="w-3 h-3 mr-1" />, className: '' },
   };
   const c = config[action] || config.FAILED;
@@ -103,8 +105,8 @@ function ActionBadge({ action }: { action: string }) {
 
 function RiskScoreDisplay({ score }: { score: number }) {
   const percentage = Math.round(score * 100);
-  const label = percentage >= 80 ? 'Critical' : percentage >= 50 ? 'Medium' : percentage > 0 ? 'Low' : 'None';
-  const color = percentage >= 80 ? 'text-red-500' : percentage >= 50 ? 'text-amber-500' : 'text-emerald-500';
+  const label = percentage >= 80 ? 'Critical' : percentage >= 40 ? 'Medium' : percentage > 0 ? 'Low' : 'None';
+  const color = percentage >= 80 ? 'text-red-500' : percentage >= 40 ? 'text-amber-500' : 'text-emerald-500';
 
   return (
     <div className="space-y-2">
@@ -333,6 +335,54 @@ export function Playground() {
                   </div>
                 </CardContent>
               </Card>
+
+              {/* Decision notices */}
+              {result.final_action === 'WARN' && (
+                <Card className="border-yellow-500/40 bg-yellow-500/10">
+                  <CardContent className="pt-6 flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 text-yellow-600 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-medium text-yellow-800 dark:text-yellow-300">Allowed with warning</p>
+                      <p className="text-sm text-muted-foreground mt-1">
+                        Sensitive content was detected, but an active policy allowed this
+                        request to proceed. The finding was recorded for audit.
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+
+              {result.final_action === 'APPROVAL_PENDING' && (
+                <Card className="border-sky-500/40 bg-sky-500/10">
+                  <CardContent className="pt-6 flex items-start gap-3">
+                    <Clock className="w-5 h-5 text-sky-600 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-medium text-sky-800 dark:text-sky-300">Held for manual review</p>
+                      <p className="text-sm text-muted-foreground mt-1">
+                        A policy requires reviewer approval. Nothing was sent to the AI
+                        provider. An analyst can approve or reject this request on the
+                        Reviews page; you will need to resubmit it after approval.
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+
+              {result.final_action === 'FAILED' && (
+                <Card className="border-destructive/40 bg-destructive/10">
+                  <CardContent className="pt-6 flex items-start gap-3">
+                    <ShieldX className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-medium text-destructive">Provider routing failed</p>
+                      <p className="text-sm text-muted-foreground mt-1">
+                        The gateway decision completed, but the prompt could not be
+                        delivered to the selected AI destination. No response was
+                        returned.
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
 
               {/* Findings */}
               {result.findings.length > 0 && (

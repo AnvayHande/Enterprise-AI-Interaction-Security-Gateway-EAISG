@@ -415,7 +415,7 @@ export function Settings() {
                           <TableCell className="font-medium">{u.username}</TableCell>
                           <TableCell className="text-muted-foreground">{u.email}</TableCell>
                           <TableCell>
-                            <Badge variant={u.role === 'ADMIN' ? 'default' : u.role === 'MANAGER' ? 'secondary' : 'outline'}>
+                            <Badge variant={u.role === 'ADMIN' ? 'default' : u.role === 'ANALYST' ? 'secondary' : 'outline'}>
                               {u.role}
                             </Badge>
                           </TableCell>
@@ -484,9 +484,9 @@ export function Settings() {
             <div className="space-y-2">
               <label className="text-sm font-medium">Trust Level</label>
               <Select value={destFormData.trust_level} onChange={(e: any) => setDestFormData({...destFormData, trust_level: e.target.value})}>
-                <option value="PUBLIC">PUBLIC</option>
+                <option value="PARTNER">PARTNER</option>
                 <option value="INTERNAL">INTERNAL</option>
-                <option value="CONFIDENTIAL">CONFIDENTIAL</option>
+                <option value="PUBLIC">PUBLIC</option>
               </Select>
             </div>
             <DialogFooter>
@@ -521,9 +521,9 @@ export function Settings() {
             <div className="space-y-2">
               <label className="text-sm font-medium">Trust Level</label>
               <Select value={destFormData.trust_level} onChange={(e: any) => setDestFormData({...destFormData, trust_level: e.target.value})}>
-                <option value="PUBLIC">PUBLIC</option>
+                <option value="PARTNER">PARTNER</option>
                 <option value="INTERNAL">INTERNAL</option>
-                <option value="CONFIDENTIAL">CONFIDENTIAL</option>
+                <option value="PUBLIC">PUBLIC</option>
               </Select>
             </div>
             <DialogFooter>
@@ -578,9 +578,7 @@ export function Settings() {
                   onChange={(e) => setUserFormData({ ...userFormData, role: e.target.value })}
                 >
                   <option value="EMPLOYEE">EMPLOYEE</option>
-                  <option value="DEVELOPER">DEVELOPER</option>
                   <option value="ANALYST">ANALYST</option>
-                  <option value="MANAGER">MANAGER</option>
                   <option value="ADMIN">ADMIN</option>
                 </Select>
               </div>
@@ -620,9 +618,7 @@ export function Settings() {
                     onChange={(e) => setSelectedUser({ ...selectedUser, role: e.target.value })}
                   >
                     <option value="EMPLOYEE">EMPLOYEE</option>
-                    <option value="DEVELOPER">DEVELOPER</option>
                     <option value="ANALYST">ANALYST</option>
-                    <option value="MANAGER">MANAGER</option>
                     <option value="ADMIN">ADMIN</option>
                   </Select>
                 </div>

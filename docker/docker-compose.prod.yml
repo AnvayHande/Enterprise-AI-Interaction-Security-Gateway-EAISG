@@ -1,23 +1,48 @@
-version: '3.8'
-
 services:
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.backend
+    image: eaisg-backend:latest
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/eaisg
+      - ENVIRONMENT=production
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set}
+      - AUTO_CREATE_TABLES=false
+    depends_on:
+      db:
+        condition: service_healthy
+
   backend:
     build:
       context: ..
       dockerfile: docker/Dockerfile.backend
     image: eaisg-backend:latest
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
     restart: always
     environment:
-      - DATABASE_URL=postgresql://postgres:secure_password@db:5432/eaisg
-      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/eaisg
       - ENVIRONMENT=production
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set}
+      - AUTO_CREATE_TABLES=false
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost}
+      - CLAMAV_HOST=clamav
+      - CLAMAV_PORT=3310
+      - FAIL_OPEN_ON_SCANNER_DOWN=false
+      - ESCALATION_WEBHOOK_URL=${ESCALATION_WEBHOOK_URL:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
     ports:
       - "8000:8000"
     depends_on:
-      - db
-      - redis
+      migrate:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      clamav:
+        condition: service_started
     deploy:
-      replicas: 3
+      replicas: 2
       update_config:
         parallelism: 1
         delay: 10s
@@ -25,46 +50,31 @@ services:
       restart_policy:
         condition: on-failure
 
-  worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.backend
-    image: eaisg-backend:latest
-    command: celery -A core.celery_app worker --loglevel=info
-    restart: always
-    environment:
-      - DATABASE_URL=postgresql://postgres:secure_password@db:5432/eaisg
-      - REDIS_URL=redis://redis:6379/0
-      - ENVIRONMENT=production
-    depends_on:
-      - db
-      - redis
-    deploy:
-      replicas: 2
-
   db:
     image: postgres:15
     restart: always
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: secure_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: eaisg
     volumes:
       - pgdata:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
-  redis:
-    image: redis:7
+  clamav:
+    image: clamav/clamav:stable
     restart: always
-    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
     volumes:
-      - redisdata:/data
+      - clamavdata:/var/lib/clamav
 
   frontend:
     build:
-      context: ../frontend
-      dockerfile: ../docker/Dockerfile.frontend
+      context: ..
+      dockerfile: docker/Dockerfile.frontend
     image: eaisg-frontend:latest
     restart: always
     ports:
@@ -74,4 +84,4 @@ services:
 
 volumes:
   pgdata:
-  redisdata:
+  clamavdata:

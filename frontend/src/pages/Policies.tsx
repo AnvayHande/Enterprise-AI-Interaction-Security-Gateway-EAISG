@@ -23,9 +23,19 @@ interface Policy {
   priority: number;
   enabled: boolean;
   action: string;
+  conditions?: {
+    category?: string | string[];
+    min_confidence?: number;
+    role?: string;
+    department_id?: number;
+  };
 }
 
-export function Policies() {
+interface PoliciesProps {
+  canEdit?: boolean;
+}
+
+export function Policies({ canEdit = false }: PoliciesProps) {
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(false);
@@ -36,6 +46,8 @@ export function Policies() {
     description: '',
     priority: 10,
     action: 'BLOCK',
+    category: '',
+    min_confidence: 0.7,
   });
 
   const fetchPolicies = async () => {
@@ -53,19 +65,51 @@ export function Policies() {
     fetchPolicies();
   }, []);
 
+  const buildConditions = () => {
+    const conditions: Record<string, unknown> = {};
+    const categories = formData.category
+      .split(',')
+      .map((value) => value.trim().toUpperCase())
+      .filter(Boolean);
+    if (categories.length === 1) {
+      conditions.category = categories[0];
+    } else if (categories.length > 1) {
+      conditions.category = categories;
+    }
+    if (formData.min_confidence > 0) {
+      conditions.min_confidence = formData.min_confidence;
+    }
+    return conditions;
+  };
+
+  const resetForm = () => {
+    setFormData({
+      name: '',
+      description: '',
+      priority: 10,
+      action: 'BLOCK',
+      category: '',
+      min_confidence: 0.7,
+    });
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       await api.createPolicy({
-        ...formData,
+        name: formData.name,
+        description: formData.description,
+        priority: formData.priority,
+        action: formData.action,
+        conditions: buildConditions(),
         enabled: true,
       });
       setOpen(false);
       fetchPolicies();
-      setFormData({ name: '', description: '', priority: 10, action: 'BLOCK' });
-    } catch (err) {
+      resetForm();
+    } catch (err: any) {
       console.error('Failed to create policy', err);
-      alert('Failed to create policy');
+      alert(err.message || 'Failed to create policy');
     }
   };
 
@@ -78,13 +122,14 @@ export function Policies() {
         description: formData.description,
         priority: formData.priority,
         action: formData.action,
+        conditions: buildConditions(),
       });
       setOpenEdit(false);
       setSelectedPolicy(null);
       fetchPolicies();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to update policy', err);
-      alert('Failed to update policy');
+      alert(err.message || 'Failed to update policy');
     }
   };
 
@@ -94,9 +139,9 @@ export function Policies() {
         enabled: !policy.enabled,
       });
       fetchPolicies();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to toggle policy status', err);
-      alert('Failed to update policy status');
+      alert(err.message || 'Failed to update policy status');
     }
   };
 
@@ -105,9 +150,9 @@ export function Policies() {
     try {
       await api.deletePolicy(id);
       fetchPolicies();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to delete policy', err);
-      alert('Failed to delete policy');
+      alert(err.message || 'Failed to delete policy');
     }
   };
 
@@ -122,9 +167,11 @@ export function Policies() {
         </div>
         
         <div className="flex items-center space-x-2">
+          {!canEdit && <Badge variant="secondary">Read-only</Badge>}
           <Button variant="outline" size="sm" onClick={fetchPolicies}>
             Refresh
           </Button>
+          {canEdit && (
           <Dialog open={open} onOpenChange={setOpen}>
             <DialogTrigger asChild>
               <Button>Create Policy</Button>
@@ -156,7 +203,7 @@ export function Policies() {
                 </div>
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
-                    <label className="text-sm font-medium">Priority (lower = higher prio)</label>
+                    <label className="text-sm font-medium">Priority (higher runs first)</label>
                     <Input 
                       type="number" 
                       required 
@@ -173,16 +220,42 @@ export function Policies() {
                       <option value="BLOCK">BLOCK</option>
                       <option value="SANITIZE">SANITIZE</option>
                       <option value="WARN">WARN</option>
+                      <option value="REVIEW">REVIEW</option>
                       <option value="ALLOW">ALLOW</option>
                     </Select>
                   </div>
                 </div>
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Finding category (optional)</label>
+                    <Input
+                      value={formData.category}
+                      onChange={(e: any) => setFormData({...formData, category: e.target.value})}
+                      placeholder="e.g. PII, CREDENTIALS"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Minimum confidence</label>
+                    <Input
+                      type="number"
+                      step="0.05"
+                      min="0"
+                      max="1"
+                      value={formData.min_confidence}
+                      onChange={(e: any) => setFormData({...formData, min_confidence: parseFloat(e.target.value) || 0})}
+                    />
+                  </div>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Leave both conditions empty to create an explicit catch-all policy.
+                </p>
                 <DialogFooter>
                   <Button type="submit">Save Policy</Button>
                 </DialogFooter>
               </form>
             </DialogContent>
           </Dialog>
+          )}
         </div>
       </div>
 
@@ -213,7 +286,7 @@ export function Policies() {
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
-                <label className="text-sm font-medium">Priority</label>
+                <label className="text-sm font-medium">Priority (higher runs first)</label>
                 <Input 
                   type="number" 
                   required 
@@ -230,8 +303,30 @@ export function Policies() {
                   <option value="BLOCK">BLOCK</option>
                   <option value="SANITIZE">SANITIZE</option>
                   <option value="WARN">WARN</option>
+                  <option value="REVIEW">REVIEW</option>
                   <option value="ALLOW">ALLOW</option>
                 </Select>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <label className="text-sm font-medium">Finding category (optional)</label>
+                <Input
+                  value={formData.category}
+                  onChange={(e: any) => setFormData({...formData, category: e.target.value})}
+                  placeholder="e.g. PII"
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">Minimum confidence</label>
+                <Input
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="1"
+                  value={formData.min_confidence}
+                  onChange={(e: any) => setFormData({...formData, min_confidence: parseFloat(e.target.value) || 0})}
+                />
               </div>
             </div>
             <DialogFooter>
@@ -247,9 +342,10 @@ export function Policies() {
             <TableRow>
               <TableHead className="w-[100px]">Priority</TableHead>
               <TableHead>Name</TableHead>
+              <TableHead>Conditions</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Action</TableHead>
-              <TableHead className="text-right">Controls</TableHead>
+              {canEdit && <TableHead className="text-right">Controls</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -260,7 +356,15 @@ export function Policies() {
                   <p className="font-semibold">{policy.name}</p>
                   {policy.description && <p className="text-xs text-muted-foreground">{policy.description}</p>}
                 </TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  {policy.conditions && Object.keys(policy.conditions).length > 0
+                    ? Object.entries(policy.conditions)
+                        .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join('|') : value}`)
+                        .join(', ')
+                    : 'Catch-all'}
+                </TableCell>
                 <TableCell>
+                  {canEdit ? (
                   <button
                     onClick={() => handleToggleEnabled(policy)}
                     className="inline-flex cursor-pointer transition hover:opacity-80"
@@ -270,23 +374,32 @@ export function Policies() {
                       {policy.enabled ? 'Enabled (Active)' : 'Disabled (Paused)'}
                     </Badge>
                   </button>
+                  ) : (
+                    <Badge variant={policy.enabled ? 'default' : 'secondary'}>
+                      {policy.enabled ? 'Enabled (Active)' : 'Disabled (Paused)'}
+                    </Badge>
+                  )}
                 </TableCell>
                 <TableCell>
                   <Badge variant={policy.action === 'BLOCK' ? 'destructive' : policy.action === 'SANITIZE' ? 'default' : policy.action === 'WARN' ? 'secondary' : 'outline'}>
                     {policy.action}
                   </Badge>
                 </TableCell>
+                {canEdit && (
                 <TableCell className="text-right space-x-1">
                   <Button 
                     variant="ghost" 
                     size="sm" 
                     onClick={() => {
                       setSelectedPolicy(policy);
+                      const category = policy.conditions?.category;
                       setFormData({
                         name: policy.name,
                         description: policy.description || '',
                         priority: policy.priority,
                         action: policy.action,
+                        category: Array.isArray(category) ? category.join(', ') : (category || ''),
+                        min_confidence: policy.conditions?.min_confidence ?? 0,
                       });
                       setOpenEdit(true);
                     }}
@@ -302,6 +415,7 @@ export function Policies() {
                     Delete
                   </Button>
                 </TableCell>
+                )}
               </TableRow>
             ))}
           </TableBody>

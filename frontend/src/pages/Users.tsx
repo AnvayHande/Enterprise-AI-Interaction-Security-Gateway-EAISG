@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { AlertCircle } from 'lucide-react';
 import { api } from '../lib/api';
 
 interface UserRisk {
@@ -16,14 +17,17 @@ export function Users() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchUsers = async () => {
     setIsRefreshing(true);
+    setError(null);
     try {
       const data = await api.getUsersRisk(30);
       setUsers(data);
     } catch (err) {
       console.error('Failed to load user risks', err);
+      setError(err instanceof Error ? err.message : 'Failed to load user risk data.');
     } finally {
       setLoading(false);
       setIsRefreshing(false);
@@ -71,6 +75,17 @@ export function Users() {
           </div>
         </div>
       </div>
+
+      {error && (
+        <div className="flex items-center gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span className="flex-1">{error}</span>
+          <Button variant="outline" size="sm" onClick={fetchUsers} disabled={isRefreshing}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       <div className="rounded-md border bg-card">
         <Table>
           <TableHeader>
@@ -85,7 +100,7 @@ export function Users() {
             {filteredUsers.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={4} className="text-center text-muted-foreground py-6">
-                  No user activity recorded in the selected period.
+                  {error ? 'User risk data could not be loaded.' : 'No user activity recorded in the selected period.'}
                 </TableCell>
               </TableRow>
             ) : (

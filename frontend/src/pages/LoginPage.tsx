@@ -7,8 +7,8 @@ interface LoginPageProps {
 }
 
 export function LoginPage({ onSuccess }: LoginPageProps) {
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,7 +64,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
                   value={username}
                   onChange={e => setUsername(e.target.value)}
                   className="w-full pl-9 pr-3 py-2 rounded-md border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 transition"
-                  placeholder="admin"
+                  placeholder="your.username"
                 />
               </div>
             </div>
@@ -100,7 +100,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
           </form>
 
           <p className="text-xs text-muted-foreground text-center pt-1">
-            Default credentials: <code className="bg-muted px-1 rounded">admin</code> / <code className="bg-muted px-1 rounded">admin</code>
+            Accounts are provisioned by your administrator.
           </p>
         </div>
       </div>

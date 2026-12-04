@@ -91,6 +91,7 @@ class Request(Base):
     final_action: Mapped[Optional[str]] = mapped_column(String(50)) # ALLOW, BLOCK, WARN
     risk_score: Mapped[Optional[float]] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True)) # set when manually reviewed
 
     user: Mapped["User"] = relationship(back_populates="requests")
     findings: Mapped[List["Finding"]] = relationship(back_populates="request")

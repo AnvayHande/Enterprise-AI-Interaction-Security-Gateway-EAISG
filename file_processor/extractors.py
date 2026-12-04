@@ -1,55 +1,288 @@
 import io
-import pdfplumber
-import docx
-import openpyxl
-from fastapi import HTTPException
 import logging
+import zipfile
+from typing import List, Optional
+from xml.etree import ElementTree as ET
+
+import openpyxl
+import pdfplumber
+from fastapi import HTTPException
 
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
-
 logger = logging.getLogger(__name__)
+
+MAX_EXTRACTED_CHARS = 500_000
+
+# Legacy OLE2 compound-file signature used by .doc, .xls and encrypted
+# Office documents.  These are NOT ZIP packages, so they can never be read
+# by python-docx / openpyxl.
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+# Relationship type suffixes for the main document part.  Word can emit the
+# transitional ("schemas.openxmlformats.org") or Strict ("purl.oclc.org")
+# variant; we accept both.
+_MAIN_DOC_REL_SUFFIXES = ("/officeDocument",)
+
+
+def _localname(tag: str) -> str:
+    """Return an XML tag name without its namespace."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _looks_like_ole2(file_content: bytes) -> bool:
+    return file_content.startswith(_OLE2_MAGIC)
+
+
+def _looks_like_rtf(file_content: bytes) -> bool:
+    return file_content.lstrip()[:5] == b"{\\rtf"
+
+
+def _looks_like_html(file_content: bytes) -> bool:
+    head = file_content.lstrip()[:200].lower()
+    return head.startswith(b"<!doctype html") or head.startswith(b"<html")
+
+
+def _legacy_office_error(extension: str) -> HTTPException:
+    ext = extension or ".doc"
+    return HTTPException(
+        status_code=400,
+        detail=(
+            f"This is not a modern {ext} file. It is an older/legacy Office "
+            "file (or a password-protected document). Open it in Microsoft "
+            f"Word, remove any password, then use File > Save As and choose "
+            f"{ext} (Word Document) before uploading it again."
+        ),
+    )
+
+
+def _find_main_document_part(zf: zipfile.ZipFile, names: List[str]) -> Optional[str]:
+    """Locate the main Word document XML part inside a DOCX package."""
+    if "word/document.xml" in names:
+        return "word/document.xml"
+
+    # Follow the package relationships (handles Strict OOXML and custom paths).
+    if "_rels/.rels" in names:
+        try:
+            root = ET.fromstring(zf.read("_rels/.rels"))
+            for rel in root:
+                rel_type = rel.get("Type", "")
+                if rel_type.endswith(_MAIN_DOC_REL_SUFFIXES):
+                    target = (rel.get("Target") or "").lstrip("/")
+                    if target and target in names:
+                        return target
+        except ET.ParseError:
+            logger.warning("Could not parse _rels/.rels in DOCX package")
+
+    # Last resort: any plausible Word document XML part.
+    for name in names:
+        lowered = name.lower()
+        if (
+            lowered.startswith("word/")
+            and lowered.endswith(".xml")
+            and "document" in lowered
+        ):
+            return name
+    return None
+
+
+def _docx_xml_to_text(xml_bytes: bytes) -> str:
+    """Extract readable text from a WordprocessingML document part.
+
+    This is intentionally namespace-agnostic so it works for both
+    Transitional and Strict Open XML documents, and does not depend on the
+    package relationship metadata that python-docx is strict about.
+    """
+    root = ET.fromstring(xml_bytes)
+    chunks: List[str] = []
+
+    def walk(node: ET.Element) -> None:
+        name = _localname(node.tag)
+        if name == "t":
+            if node.text:
+                chunks.append(node.text)
+        elif name == "tab":
+            chunks.append("\t")
+        elif name in {"br", "cr"}:
+            chunks.append("\n")
+        for child in node:
+            walk(child)
+        if name == "p":
+            chunks.append("\n")
+        elif name in {"tc", "tr"}:
+            chunks.append(" ")
+
+    walk(root)
+    text = "".join(chunks)
+    # Collapse the runs of blank lines produced by paragraph boundaries while
+    # keeping intentional single line breaks.
+    lines = [line.strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def _extract_docx_text(file_content: bytes, filename: str) -> str:
+    extension = (filename.rsplit(".", 1)[-1] if "." in filename else "docx")
+    display_ext = f".{extension.lower()}"
+
+    if _looks_like_ole2(file_content):
+        raise _legacy_office_error(display_ext)
+    if _looks_like_rtf(file_content):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This file is actually an RTF document with a Word extension. "
+                "Open it in Word and use File > Save As > Word Document "
+                "(*.docx), then upload it again."
+            ),
+        )
+    if _looks_like_html(file_content):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This file is actually an HTML/web page with a Word extension. "
+                "Open it in Word and use File > Save As > Word Document "
+                "(*.docx), then upload it again."
+            ),
+        )
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_content)) as zf:
+            names = zf.namelist()
+            main_part = _find_main_document_part(zf, names)
+            if not main_part:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "This .docx file is damaged or is not a real Word "
+                        "document (no document body was found). Open it in "
+                        "Word and re-save it with File > Save As > Word "
+                        "Document (*.docx)."
+                    ),
+                )
+            return _docx_xml_to_text(zf.read(main_part))
+    except zipfile.BadZipFile as exc:
+        logger.warning("DOCX is not a valid ZIP package: %s", exc)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This file is not a valid .docx document. It may be "
+                "corrupted, or it may be an older Word file that was renamed. "
+                "Open it in Word and re-save it with File > Save As > Word "
+                "Document (*.docx)."
+            ),
+        ) from exc
+    except ET.ParseError as exc:
+        logger.warning("DOCX document XML could not be parsed: %s", exc)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The Word document body is corrupted and could not be read. "
+                "Open it in Word, re-save it with File > Save As > Word "
+                "Document (*.docx), then upload it again."
+            ),
+        ) from exc
+
+
+def _extract_xlsx_text(file_content: bytes) -> str:
+    def _load_and_extract(data_only: bool) -> str:
+        workbook = openpyxl.load_workbook(io.BytesIO(file_content), data_only=data_only)
+        text_parts: List[str] = []
+        for sheet in workbook.worksheets:
+            for row in sheet.iter_rows(values_only=True):
+                row_texts = [str(cell) for cell in row if cell is not None]
+                if row_texts:
+                    text_parts.append(" ".join(row_texts))
+        return "\n".join(text_parts)
+
+    try:
+        # First try with data_only=True to get cached formula results.
+        extracted = _load_and_extract(data_only=True)
+        # If data_only yields nothing useful, formulas had no cached values;
+        # fall back to reading the formula text itself.
+        if not extracted.strip():
+            extracted = _load_and_extract(data_only=False)
+        return extracted
+    except Exception as exc:  # noqa: BLE001 - openpyxl raises many types
+        logger.warning("XLSX could not be opened: %s", exc)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This file could not be read as an Excel workbook. It may be "
+                "corrupted or password-protected. Open it in Excel, remove any "
+                "password, and save it as .xlsx before uploading again."
+            ),
+        ) from exc
+
+
+def _extract_pdf_text(file_content: bytes) -> str:
+    try:
+        text_parts: List[str] = []
+        with pdfplumber.open(io.BytesIO(file_content)) as pdf:
+            for page in pdf.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    text_parts.append(page_text)
+        return "\n".join(text_parts)
+    except Exception as exc:  # noqa: BLE001 - pdfplumber raises many types
+        logger.warning("PDF could not be read: %s", exc)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This PDF could not be read. It may be corrupted or "
+                "password-protected. Re-save the PDF without a password, or "
+                "export it again, then upload it."
+            ),
+        ) from exc
+
 
 class FileExtractor:
     @staticmethod
-    def extract_text(file_content: bytes, mime_type: str) -> str:
+    def extract_text(
+        file_content: bytes, mime_type: str, filename: str = "upload"
+    ) -> str:
         try:
-            if mime_type == "text/plain" or mime_type == "application/json":
-                # Assuming utf-8 for MVP, with fallback replacing errors
-                return file_content.decode('utf-8', errors='replace')
-                
+            if mime_type in {"text/plain", "application/json"}:
+                text = file_content.decode("utf-8", errors="replace")
+
             elif mime_type == "application/pdf":
-                text_parts = []
-                with pdfplumber.open(io.BytesIO(file_content)) as pdf:
-                    for page in pdf.pages:
-                        page_text = page.extract_text()
-                        if page_text:
-                            text_parts.append(page_text)
-                return "\n".join(text_parts)
-                
-            elif mime_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-                doc = docx.Document(io.BytesIO(file_content))
-                text_parts = [para.text for para in doc.paragraphs]
-                # Also extract text from tables
-                for table in doc.tables:
-                    for row in table.rows:
-                        for cell in row.cells:
-                            if cell.text:
-                                text_parts.append(cell.text)
-                return "\n".join(text_parts)
-                
-            elif mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-                wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
-                text_parts = []
-                for sheet in wb.worksheets:
-                    for row in sheet.iter_rows(values_only=True):
-                        row_texts = [str(cell) for cell in row if cell is not None]
-                        if row_texts:
-                            text_parts.append(" ".join(row_texts))
-                return "\n".join(text_parts)
-                
+                text = _extract_pdf_text(file_content)
+
+            elif mime_type == (
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            ):
+                text = _extract_docx_text(file_content, filename)
+
+            elif mime_type == (
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ):
+                text = _extract_xlsx_text(file_content)
+
             else:
-                raise HTTPException(status_code=415, detail=f"No extractor implemented for {mime_type}")
-                
-        except Exception as e:
-            logger.error(f"Failed to extract content: {str(e)}")
-            raise HTTPException(status_code=500, detail="Failed to safely extract file content.")
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Files of type {mime_type} are not supported.",
+                )
+
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 - final safety net
+            logger.exception("Unexpected failure while extracting file content")
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "The file could not be read. It may be corrupted or "
+                    "password-protected. Try opening it in its original "
+                    "application, re-saving it, and uploading it again."
+                ),
+            ) from exc
+
+        if len(text) > MAX_EXTRACTED_CHARS:
+            logger.warning(
+                "Extracted text truncated from %s to %s characters",
+                len(text),
+                MAX_EXTRACTED_CHARS,
+            )
+            text = text[:MAX_EXTRACTED_CHARS]
+
+        return text

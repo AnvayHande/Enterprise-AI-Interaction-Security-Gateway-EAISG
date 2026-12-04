@@ -44,7 +44,8 @@ class MLClassifier:
                     "category": predicted_class, # Maps to FINANCIAL, LEGAL, etc.
                     "confidence": float(confidence),
                     "detector_source": "ML_BASELINE",
-                    "evidence": text[:100] + "..." if len(text) > 100 else text
+                    # Never persist raw prompt text as evidence.
+                    "evidence": f"ML classifier flagged this text as {predicted_class}.",
                 })
         except Exception as e:
             logger.error(f"Error during ML prediction: {e}")

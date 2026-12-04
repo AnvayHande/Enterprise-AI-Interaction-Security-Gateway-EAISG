@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { AlertCircle } from 'lucide-react';
 import { api } from '../lib/api';
 
 interface RequestLog {
@@ -32,6 +33,8 @@ export function Requests() {
   const [findings, setFindings] = useState<Finding[]>([]);
   const [loadingFindings, setLoadingFindings] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [findingsError, setFindingsError] = useState<string | null>(null);
 
   const fetchRequests = async (showLoading = false) => {
     if (showLoading) setLoading(true);
@@ -39,8 +42,10 @@ export function Requests() {
     try {
       const data = await api.getRequests();
       setRequests(data);
+      setError(null);
     } catch (err) {
       console.error('Failed to load requests', err);
+      setError(err instanceof Error ? err.message : 'Failed to load the request log.');
     } finally {
       if (showLoading) setLoading(false);
       setIsRefreshing(false);
@@ -58,12 +63,17 @@ export function Requests() {
   useEffect(() => {
     if (selectedRequest) {
       setLoadingFindings(true);
+      setFindingsError(null);
       api.getRequestFindings(String(selectedRequest.id))
         .then(data => setFindings(data))
-        .catch(err => console.error('Failed to load findings', err))
+        .catch(err => {
+          console.error('Failed to load findings', err);
+          setFindingsError(err instanceof Error ? err.message : 'Failed to load findings.');
+        })
         .finally(() => setLoadingFindings(false));
     } else {
       setFindings([]);
+      setFindingsError(null);
     }
   }, [selectedRequest]);
 
@@ -110,6 +120,8 @@ export function Requests() {
             <option value="BLOCK">BLOCK</option>
             <option value="SANITIZE">SANITIZE</option>
             <option value="WARN">WARN</option>
+            <option value="APPROVAL_PENDING">APPROVAL_PENDING</option>
+            <option value="FAILED">FAILED</option>
             <option value="ALLOW">ALLOW</option>
           </select>
           <div className="flex w-full max-w-xs items-center space-x-2">
@@ -127,6 +139,17 @@ export function Requests() {
           </div>
         </div>
       </div>
+
+      {error && (
+        <div className="flex items-center gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span className="flex-1">{error}</span>
+          <Button variant="outline" size="sm" onClick={() => fetchRequests(false)} disabled={isRefreshing}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       <div className="rounded-md border bg-card">
         <Table>
           <TableHeader>
@@ -144,7 +167,7 @@ export function Requests() {
             {filteredRequests.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={7} className="text-center py-6 text-muted-foreground">
-                  {requests.length === 0 ? 'No requests logged yet.' : 'No requests match your search or filter.'}
+                  {requests.length === 0 ? (error ? 'The request log could not be loaded.' : 'No requests logged yet.') : 'No requests match your search or filter.'}
                 </TableCell>
               </TableRow>
             ) : (
@@ -160,7 +183,7 @@ export function Requests() {
                   <TableCell>{new Date(req.created_at).toLocaleString()}</TableCell>
                   <TableCell>{req.risk_score.toFixed(2)}</TableCell>
                   <TableCell className="text-right">
-                    <Badge variant={req.final_action === 'BLOCK' ? 'destructive' : req.final_action === 'SANITIZE' ? 'default' : req.final_action === 'WARN' ? 'secondary' : 'outline'}>
+                    <Badge variant={req.final_action === 'BLOCK' || req.final_action === 'FAILED' ? 'destructive' : req.final_action === 'SANITIZE' ? 'default' : req.final_action === 'WARN' || req.final_action === 'APPROVAL_PENDING' ? 'secondary' : 'outline'}>
                       {req.final_action}
                     </Badge>
                   </TableCell>
@@ -208,7 +231,7 @@ export function Requests() {
                 </div>
                 <div>
                   <p className="font-semibold text-muted-foreground">Final Action</p>
-                  <Badge variant={selectedRequest.final_action === 'BLOCK' ? 'destructive' : selectedRequest.final_action === 'SANITIZE' ? 'default' : selectedRequest.final_action === 'WARN' ? 'secondary' : 'outline'}>
+                  <Badge variant={selectedRequest.final_action === 'BLOCK' || selectedRequest.final_action === 'FAILED' ? 'destructive' : selectedRequest.final_action === 'SANITIZE' ? 'default' : selectedRequest.final_action === 'WARN' || selectedRequest.final_action === 'APPROVAL_PENDING' ? 'secondary' : 'outline'}>
                     {selectedRequest.final_action}
                   </Badge>
                 </div>
@@ -218,6 +241,8 @@ export function Requests() {
                 <div className="text-sm bg-muted p-4 rounded-md space-y-2 max-h-40 overflow-y-auto">
                   {loadingFindings ? (
                     <p>Loading findings...</p>
+                  ) : findingsError ? (
+                    <p className="text-destructive">{findingsError}</p>
                   ) : findings.length > 0 ? (
                     findings.map((f, i) => (
                       <div key={i} className="border-b border-muted-foreground/20 pb-2 last:border-0 last:pb-0">

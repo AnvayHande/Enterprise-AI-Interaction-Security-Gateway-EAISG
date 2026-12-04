@@ -1,19 +1,23 @@
+from typing import Any, Dict, List, Optional
+
 from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Any
+
 
 class PromptAnalyzeRequest(BaseModel):
-    prompt: str
-    destination_id: int
-    ai_model: Optional[str] = None
+    prompt: str = Field(min_length=1, max_length=100_000)
+    destination_id: int = Field(ge=1)
+    ai_model: Optional[str] = Field(default=None, max_length=100)
+
 
 class FindingSchema(BaseModel):
     category: str
-    confidence: float
+    confidence: float = Field(ge=0.0, le=1.0)
     detector_source: str
     evidence: Optional[str] = None
     explanation: Optional[str] = None
     start_idx: Optional[int] = None
     end_idx: Optional[int] = None
+
 
 class AnalyzeResponse(BaseModel):
     request_id: int
@@ -24,5 +28,5 @@ class AnalyzeResponse(BaseModel):
     sanitized_content: Optional[str] = None
     provider_response: Optional[str] = None
     provider_used: Optional[int] = None
-    response_findings: Optional[List[FindingSchema]] = []
+    response_findings: List[FindingSchema] = Field(default_factory=list)
     response_action: Optional[str] = None

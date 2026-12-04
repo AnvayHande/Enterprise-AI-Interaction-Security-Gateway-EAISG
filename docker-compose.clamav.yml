@@ -1,0 +1,34 @@
+# Standalone ClamAV service for local development.
+#
+# Runs clamav/clamav and exposes clamd on localhost:3310 so the EAISG backend
+# (run locally with run_dev.bat) can reach it and actually scan uploads.
+#
+# Usage:
+#   docker compose -f docker-compose.clamav.yml up -d
+#
+# Notes:
+#   * ClamAV downloads signature definitions on first start (can take a few
+#     minutes). Until ClamAV reports healthy, the backend fails closed and
+#     uploads are rejected.
+#   * Keep FAIL_OPEN_ON_SCANNER_DOWN=false so uploads are genuinely scanned.
+
+services:
+  clamav:
+    image: clamav/clamav:stable
+    container_name: eaisg-clamav
+    restart: unless-stopped
+    ports:
+      - "3310:3310"
+    volumes:
+      - clamavdata:/var/lib/clamav
+    healthcheck:
+      # clamdscan talks to the local clamd socket; this proves the daemon is
+      # actually reachable, not just that the binary exists.
+      test: ["CMD-SHELL", "clamdscan --config-file=/etc/clamav/clamd.conf /etc/clamav/clamd.conf >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  clamavdata:

@@ -25,7 +25,10 @@ class RegexSecretDetector:
         self.allowlist = [
             "your_api_key_here",
             "example_token",
-            "insert_key_here"
+            "insert_key_here",
+            # AWS documentation examples (not real credentials)
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         ]
         
     def _shannon_entropy(self, data: str) -> float:

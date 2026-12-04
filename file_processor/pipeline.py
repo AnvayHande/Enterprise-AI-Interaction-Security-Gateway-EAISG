@@ -27,6 +27,8 @@ class FileProcessingPipeline:
         self.malware_scanner.scan(file_content)
         
         # 5. Content Extraction
-        extracted_text = self.extractor.extract_text(file_content, mime_type)
+        extracted_text = self.extractor.extract_text(
+            file_content, mime_type, filename
+        )
         
         return extracted_text, file_hash, mime_type

@@ -47,7 +47,7 @@ export function Overview() {
         <p className="text-destructive font-medium text-sm">{error}</p>
         <div className="flex justify-center space-x-3">
           <Button onClick={() => init(true, days)} variant="outline" size="sm">Retry</Button>
-          <Button onClick={() => { localStorage.removeItem('access_token'); window.location.reload(); }} size="sm">Login Again</Button>
+          <Button onClick={async () => { await api.logout(); window.location.reload(); }} size="sm">Login Again</Button>
         </div>
       </div>
     );

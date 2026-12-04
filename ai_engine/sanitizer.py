@@ -1,4 +1,4 @@
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 class Sanitizer:
     """
@@ -33,3 +33,12 @@ class Sanitizer:
             last_redacted_start = start
 
         return sanitized_text
+
+    @staticmethod
+    def mask_evidence(evidence: Optional[str], category: str) -> str:
+        """Replace raw PII evidence with a category placeholder."""
+        if not evidence or not isinstance(evidence, str):
+            return ""
+        if category.startswith("PII_"):
+            return f"<{category}_REDACTED>"
+        return evidence

@@ -1,38 +1,42 @@
 import hashlib
-from fastapi import APIRouter, Depends, File, UploadFile, Form, HTTPException, status
-from sqlalchemy.orm import Session
-from sqlalchemy import desc
-from typing import Optional, Dict, Any, List
+import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
-from database.session import get_db
-from database.models import User, Request as DBRequest, Finding as DBFinding, AuditLog
-from security.dependencies import get_current_user
-from backend.schemas.analyze import PromptAnalyzeRequest, AnalyzeResponse, FindingSchema
-from backend.middleware.rate_limiter import rate_limit
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy import desc, func
+from sqlalchemy.orm import Session
 
-# Detectors
-from ai_engine.detectors.presidio_pii import PresidioPIIDetector
-from ai_engine.detectors.regex_secret import RegexSecretDetector
-from ai_engine.detectors.source_code import SourceCodeDetector
-from ai_engine.detectors.financial_legal import FinancialLegalDetector
-from ai_engine.detectors.response_detector import ResponseDetector
-
-# ML Model
-from ml.classifier import MLClassifier
-
-from policy_engine.evaluator import PolicyEvaluator
-from file_processor.pipeline import FileProcessingPipeline
-from backend.utils.explanations import get_finding_explanation
-
-# Agents
 from ai_engine.agents.graph import GraphOrchestrator
 from ai_engine.aggregator import RiskAggregator
+from ai_engine.detectors.financial_legal import FinancialLegalDetector
+from ai_engine.detectors.presidio_pii import PresidioPIIDetector
+from ai_engine.detectors.regex_secret import RegexSecretDetector
+from ai_engine.detectors.response_detector import ResponseDetector
+from ai_engine.detectors.source_code import SourceCodeDetector
 from ai_engine.sanitizer import Sanitizer
+from backend.middleware.rate_limiter import rate_limit
+from backend.schemas.analyze import AnalyzeResponse, FindingSchema, PromptAnalyzeRequest
+from backend.utils.explanations import get_finding_explanation
+from core.risk_settings import get_risk_weights
+from database.config import settings
+from database.models import AIDestination
+from database.models import AuditLog
+from database.models import Finding as DBFinding
+from database.models import Request as DBRequest
+from database.models import User
+from database.session import get_db
+from file_processor.pipeline import FileProcessingPipeline
+from file_processor.validator import MAX_FILE_SIZE_BYTES
+from ml.classifier import MLClassifier
+from policy_engine.evaluator import PolicyEvaluator
+from security.dependencies import get_current_user
 
 router = APIRouter()
 
-# Instantiate detectors (in a real app, these might be dependencies or singletons)
+logger = logging.getLogger(__name__)
+
+# Long-lived, stateless components.
 pii_detector = PresidioPIIDetector()
 secret_detector = RegexSecretDetector()
 source_code_detector = SourceCodeDetector()
@@ -43,214 +47,495 @@ risk_aggregator = RiskAggregator()
 sanitizer = Sanitizer()
 response_detector = ResponseDetector()
 
-def _get_or_create_destination(db: Session, ai_model_name: Optional[str], fallback_id: int) -> int:
-    if not ai_model_name or ai_model_name == "Unknown AI":
-        return fallback_id
-    from database.models import AIDestination
-    dest = db.query(AIDestination).filter(AIDestination.name == ai_model_name).first()
-    if dest:
-        return dest.id
-    new_dest = AIDestination(
-        name=ai_model_name,
-        provider=ai_model_name.lower(),
-        trust_level="PUBLIC"
+MAX_RESPONSE_FINDINGS = 50
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_destination(
+    db: Session, ai_model_name: Optional[str], fallback_id: int
+) -> int:
+    """Resolve a client-supplied model name to an existing active destination.
+
+    Client input never creates destination rows. Unknown or inactive requested
+    destinations are rejected to prevent silent fallback to an unintended provider.
+    """
+    if ai_model_name and ai_model_name.strip() and ai_model_name != "Unknown AI":
+        destination = (
+            db.query(AIDestination)
+            .filter(
+                func.lower(AIDestination.name) == ai_model_name.strip().lower(),
+                AIDestination.is_active.is_(True),
+            )
+            .first()
+        )
+        if destination:
+            return destination.id
+        # Explicit model name provided but not found/active — reject.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"AI destination '{ai_model_name}' not found or inactive. "
+                "Select a valid active destination."
+            ),
+        )
+
+    # No explicit model name: use the numeric fallback_id the caller requested.
+    destination = db.get(AIDestination, fallback_id)
+    if destination and destination.is_active:
+        return destination.id
+
+    # Fallback ID invalid/inactive — reject instead of silently picking another.
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "No valid AI destination was specified. Create one in Settings "
+            "and select it before sending a request."
+        ),
     )
-    db.add(new_dest)
+
+
+def _run_detectors(text: str) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    findings.extend(pii_detector.analyze(text))
+    findings.extend(secret_detector.analyze(text))
+    findings.extend(source_code_detector.analyze(text))
+    findings.extend(financial_legal_detector.analyze(text))
+    findings.extend(ml_classifier.analyze(text))
+    return findings
+
+
+def _normalise_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop informational SAFE labels, clamp confidence, and mask raw PII evidence."""
+    normalised: List[Dict[str, Any]] = []
+    for finding in findings:
+        category = str(finding.get("category", "UNKNOWN")).upper()
+        if category in {"SAFE", "AGENT_ERROR"}:
+            continue
+
+        confidence = max(0.0, min(1.0, float(finding.get("confidence", 0.0))))
+        evidence = finding.get("evidence")
+
+        # The LLM must not be trusted to avoid echoing the prompt.
+        if finding.get("detector_source") == "LANGGRAPH_AGENT":
+            evidence = f"LLM reasoning flagged this content as {category}."
+        elif category.startswith("PII_"):
+            # Mask raw PII evidence before it reaches logs/DB/API.
+            evidence = sanitizer.mask_evidence(evidence, category)
+        elif isinstance(evidence, str) and len(evidence) > 300:
+            # Detector evidence is a short redacted snippet, never a dump of
+            # the user's content.
+            evidence = evidence[:297] + "..."
+
+        item: Dict[str, Any] = {
+            "category": category,
+            "confidence": confidence,
+            "detector_source": str(finding.get("detector_source", "UNKNOWN")),
+            "evidence": evidence,
+        }
+        if finding.get("start_idx") is not None:
+            item["start_idx"] = int(finding["start_idx"])
+        if finding.get("end_idx") is not None:
+            item["end_idx"] = int(finding["end_idx"])
+        normalised.append(item)
+    return normalised
+
+
+def _agent_findings(text: str) -> List[Dict[str, Any]]:
+    try:
+        return _normalise_findings(graph_orchestrator.analyze(text))
+    except Exception:
+        # The LLM layer is optional; failure must not change the deterministic
+        # decision or leak exception text into the response.
+        return []
+
+
+def _to_api_findings(findings: List[Dict[str, Any]]) -> List[FindingSchema]:
+    output: List[FindingSchema] = []
+    for finding in findings:
+        item = finding.copy()
+        item.pop("start_idx", None)
+        item.pop("end_idx", None)
+        item["explanation"] = get_finding_explanation(item["category"])
+        output.append(FindingSchema(**item))
+    return output
+
+
+def _analyse_text(
+    text: str,
+    user: User,
+    db: Session,
+    *,
+    include_agent: bool = True,
+) -> Dict[str, Any]:
+    weights = get_risk_weights(db)
+    low = float(weights["low_risk_threshold"])
+    high = float(weights["high_risk_threshold"])
+
+    findings = _normalise_findings(_run_detectors(text))
+    risk_score, breakdown = risk_aggregator.deduplicate_and_score(findings, weights)
+
+    # The optional LLM is only consulted in the ambiguous band.
+    if include_agent and low <= risk_score <= high:
+        agent_findings = _agent_findings(text)
+        if agent_findings:
+            findings.extend(agent_findings)
+            risk_score, breakdown = risk_aggregator.deduplicate_and_score(
+                findings, weights
+            )
+
+    evaluator = PolicyEvaluator(
+        db, low_risk_threshold=low, high_risk_threshold=high
+    )
+    action = evaluator.evaluate(findings, risk_score, user)
+
+    sanitized_content: Optional[str] = None
+    text_to_route = text
+
+    if action == "SANITIZE":
+        redactable = [
+            finding
+            for finding in findings
+            if finding.get("start_idx") is not None
+            and finding.get("end_idx") is not None
+        ]
+        if not redactable:
+            # A policy demanded sanitisation, but nothing can be safely redacted.
+            action = "BLOCK"
+        else:
+            sanitized_content = sanitizer.redact_text(text, findings)
+            if sanitized_content == text:
+                action = "BLOCK"
+            else:
+                # Verify the redaction before anything leaves the gateway.
+                residual_findings = _normalise_findings(
+                    _run_detectors(sanitized_content)
+                )
+                residual_risk, _ = risk_aggregator.deduplicate_and_score(
+                    residual_findings, weights
+                )
+
+                # Any residual risk above the low threshold means the redaction
+                # did not fully remove sensitive content. Fail closed.
+                if residual_risk > low:
+                    action = "BLOCK"
+                    sanitized_content = None
+                else:
+                    text_to_route = sanitized_content
+
+    if action == "REVIEW":
+        action = "APPROVAL_PENDING"
+
+    return {
+        "findings": findings,
+        "risk_score": risk_score,
+        "aggregation_breakdown": breakdown,
+        "action": action,
+        "sanitized_content": sanitized_content,
+        "text_to_route": text_to_route,
+        "evaluator": evaluator,
+        "weights": weights,
+    }
+
+
+def _route_and_analyse_response(
+    db: Session,
+    evaluator: PolicyEvaluator,
+    destination_id: int,
+    text_to_route: str,
+    user: User,
+    weights: Dict[str, Any],
+) -> Dict[str, Any]:
+    from ai_engine.router import RoutingManager
+
+    provider_response: Optional[str] = None
+    provider_used: Optional[int] = None
+    response_action: Optional[str] = None
+    response_findings: List[Dict[str, Any]] = []
+
+    if not text_to_route:
+        return {
+            "provider_response": provider_response,
+            "provider_used": provider_used,
+            "response_action": response_action,
+            "response_findings": response_findings,
+        }
+
+    try:
+        provider_response, provider_used = RoutingManager(db).route_request(
+            destination_id, text_to_route
+        )
+    except Exception:
+        logger.exception("Routing failed for destination %s", destination_id)
+        return {
+            "provider_response": (
+                "[PROVIDER UNAVAILABLE] The request could not be delivered to "
+                "the selected AI destination."
+            ),
+            "provider_used": None,
+            "response_action": "FAILED",
+            "response_findings": [],
+            "routing_failed": True,
+        }
+
+    if provider_response:
+        raw_response_findings = response_detector.analyze(provider_response)
+        if raw_response_findings:
+            response_findings = _normalise_findings(raw_response_findings)[
+                :MAX_RESPONSE_FINDINGS
+            ]
+            response_risk, _ = risk_aggregator.deduplicate_and_score(
+                response_findings, weights
+            )
+            response_action = evaluator.evaluate(
+                response_findings, response_risk, user
+            )
+
+            if response_action == "BLOCK":
+                provider_response = "[BLOCKED BY RESPONSE ANALYZER]"
+            elif response_action == "SANITIZE":
+                # Response findings don't carry start_idx/end_idx from the
+                # response detector, so we must check if redaction actually
+                # changed the content. If not, fail closed.
+                redacted = sanitizer.redact_text(provider_response, response_findings)
+                if redacted == provider_response:
+                    # No redaction possible — the detector found something but
+                    # we can't locate it for removal. Block instead of leaking.
+                    provider_response = "[BLOCKED BY RESPONSE ANALYZER]"
+                    response_action = "BLOCK"
+                else:
+                    provider_response = redacted
+            elif response_action == "REVIEW":
+                provider_response = "[RESPONSE HELD FOR MANUAL REVIEW]"
+
+    return {
+        "provider_response": provider_response,
+        "provider_used": provider_used,
+        "response_action": response_action,
+        "response_findings": response_findings,
+    }
+
+
+def _cached_decision(
+    db: Session, user: User, content_hash: str, destination_id: int
+) -> Optional[DBRequest]:
+    if not settings.enable_request_dedup:
+        return None
+
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        minutes=settings.dedup_window_minutes
+    )
+    return (
+        db.query(DBRequest)
+        .filter(
+            DBRequest.user_id == user.id,
+            DBRequest.raw_content_hash == content_hash,
+            DBRequest.destination_id == destination_id,
+            DBRequest.created_at >= cutoff,
+            DBRequest.status == "PROCESSED",
+            DBRequest.reviewed_at.is_(None),  # exclude manually reviewed rows
+        )
+        .order_by(desc(DBRequest.created_at))
+        .first()
+    )
+
+
+def _cached_response(db: Session, cached_request: DBRequest) -> AnalyzeResponse:
+    cached_findings = (
+        db.query(DBFinding).filter(DBFinding.request_id == cached_request.id).all()
+    )
+    findings = [
+        FindingSchema(
+            category=finding.category,
+            confidence=finding.confidence,
+            evidence=finding.evidence,
+            detector_source=finding.detector_source,
+            explanation=get_finding_explanation(finding.category),
+        )
+        for finding in cached_findings
+    ]
+    return AnalyzeResponse(
+        request_id=cached_request.id,
+        final_action=cached_request.final_action or "UNKNOWN",
+        risk_score=cached_request.risk_score or 0.0,
+        findings=findings,
+        sanitized_content=None,
+        provider_response=None,
+        provider_used=cached_request.destination_id,
+    )
+
+
+def _persist(
+    db: Session,
+    user: User,
+    destination_id: int,
+    content_hash: str,
+    action: str,
+    risk_score: float,
+    findings: List[Dict[str, Any]],
+    audit_metadata: Dict[str, Any],
+) -> DBRequest:
+    status = (
+        "FAILED"
+        if action == "FAILED"
+        else ("PENDING" if action == "APPROVAL_PENDING" else "PROCESSED")
+    )
+    db_request = DBRequest(
+        user_id=user.id,
+        destination_id=destination_id,
+        request_hash=content_hash,
+        raw_content_hash=content_hash,
+        status=status,
+        final_action=action,
+        risk_score=risk_score,
+    )
+    db.add(db_request)
+    db.flush()
+
+    for finding in findings:
+        db.add(
+            DBFinding(
+                request_id=db_request.id,
+                category=finding["category"],
+                confidence=finding["confidence"],
+                evidence=finding.get("evidence"),
+                detector_source=finding["detector_source"],
+            )
+        )
+
+    db.add(
+        AuditLog(
+            event_type=f"REQUEST_{action}",
+            actor_id=user.id,
+            target_id=str(db_request.id),
+            meta_data={
+                "request_id": db_request.id,
+                "user_id": user.id,
+                "risk_score": risk_score,
+                "findings_count": len(findings),
+                **audit_metadata,
+            },
+        )
+    )
     db.commit()
-    db.refresh(new_dest)
-    return new_dest.id
+    return db_request
+
+
+# ---------------------------------------------------------------------------
+# Prompt analysis
+# ---------------------------------------------------------------------------
+
+
 @router.post("/prompt", response_model=AnalyzeResponse)
 @rate_limit(requests_per_minute=30)
 def analyze_prompt(
     payload: PromptAnalyzeRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    actual_destination_id = _get_or_create_destination(db, payload.ai_model, payload.destination_id)
+    actual_destination_id = _resolve_destination(
+        db, payload.ai_model, payload.destination_id
+    )
 
-    # 1. Normalization & Hashing
-    prompt = payload.prompt
-    raw_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
-    
-    # 1.5 Idempotency & Deduplication
-    five_mins_ago = datetime.now(timezone.utc) - timedelta(minutes=5)
-    cached_request = db.query(DBRequest).filter(
-        DBRequest.user_id == current_user.id,
-        DBRequest.raw_content_hash == raw_hash,
-        DBRequest.created_at >= five_mins_ago,
-        DBRequest.status == "PROCESSED"
-    ).order_by(desc(DBRequest.created_at)).first()
+    raw_hash = hashlib.sha256(payload.prompt.encode("utf-8")).hexdigest()
 
+    cached_request = _cached_decision(
+        db, current_user, raw_hash, actual_destination_id
+    )
     if cached_request:
-        cached_findings = db.query(DBFinding).filter(DBFinding.request_id == cached_request.id).all()
-        response_findings = [FindingSchema(
-            category=f.category, confidence=f.confidence, evidence=f.evidence, detector_source=f.detector_source,
-            explanation=get_finding_explanation(f.category)
-        ) for f in cached_findings]
-        
-        return AnalyzeResponse(
-            request_id=cached_request.id,
-            final_action=cached_request.final_action,
-            risk_score=cached_request.risk_score,
-            findings=response_findings,
-            sanitized_content=None,
-            provider_response="[CACHED RESPONSE]",
-            provider_used=cached_request.destination_id
-        )
+        cached_response = _cached_response(db, cached_request)
+        # A cached SANITIZE cannot reproduce the sanitised payload, so
+        # re-evaluate instead of returning unusable content.
+        if cached_response.final_action != "SANITIZE":
+            return cached_response
 
-    # 2. Detection (Deterministic Layer + ML Layer)
-    findings = []
-    findings.extend(pii_detector.analyze(prompt))
-    findings.extend(secret_detector.analyze(prompt))
-    findings.extend(source_code_detector.analyze(prompt))
-    findings.extend(financial_legal_detector.analyze(prompt))
-    
-    # ML Classification
-    findings.extend(ml_classifier.analyze(prompt))
-    
-    # Calculate aggregate risk score using RiskAggregator (Phase 10)
-    risk_score, aggregation_breakdown = risk_aggregator.deduplicate_and_score(findings)
-
-    # 2.5 LangGraph Confidence Gating (Phase 9)
-    # Only invoke LLM reasoning if the deterministic/ML confidence is in the gray area
-    if 0.4 <= risk_score <= 0.8:
-        agent_findings = graph_orchestrator.analyze(prompt)
-        findings.extend(agent_findings)
-        # Recalculate risk score and breakdown
-        risk_score, aggregation_breakdown = risk_aggregator.deduplicate_and_score(findings)
-
-    # 3. Policy Evaluation
-    evaluator = PolicyEvaluator(db)
-    final_action = evaluator.evaluate(findings, risk_score, current_user)
-    
-    sanitized_content = None
-
-    # 3.5 Sanitization & Verification Loop (Phase 12)
-    text_to_route = prompt
-    if final_action == "SANITIZE":
-        sanitized_content = sanitizer.redact_text(prompt, findings)
-        text_to_route = sanitized_content
-        
-        # Verify sanitization worked
-        new_findings = []
-        new_findings.extend(pii_detector.analyze(sanitized_content))
-        new_findings.extend(secret_detector.analyze(sanitized_content))
-        new_findings.extend(source_code_detector.analyze(sanitized_content))
-        new_findings.extend(financial_legal_detector.analyze(sanitized_content))
-        new_findings.extend(ml_classifier.analyze(sanitized_content))
-        
-        new_risk_score, _ = risk_aggregator.deduplicate_and_score(new_findings)
-        if new_risk_score > 0.8: # If still highly risky, escalate
-            final_action = "BLOCK"
+    result = _analyse_text(payload.prompt, current_user, db)
+    action = result["action"]
 
     provider_response = None
     provider_used = None
-    response_findings_api = []
     response_action = None
+    response_findings: List[Dict[str, Any]] = []
+    routing_failed = False
 
-    # 3.6 Route to AI Provider (Phase 13)
-    if final_action in ["ALLOW", "SANITIZE"] and text_to_route:
-        from ai_engine.router import RoutingManager
-        router_mgr = RoutingManager(db)
-        try:
-            provider_response, provider_used = router_mgr.route_request(actual_destination_id, text_to_route)
-        except Exception as e:
-            final_action = "FAILED"
-            provider_response = f"Routing failed: {str(e)}"
-
-    # 3.7 Response Analysis (Phase 15)
-    if provider_response and final_action != "FAILED":
-        resp_finds = response_detector.analyze(provider_response)
-        if resp_finds:
-            resp_risk_score, _ = risk_aggregator.deduplicate_and_score(resp_finds)
-            response_action = evaluator.evaluate(resp_finds, resp_risk_score, current_user)
-            for f in resp_finds:
-                f_out = f.copy()
-                if "start_idx" in f_out: del f_out["start_idx"]
-                if "end_idx" in f_out: del f_out["end_idx"]
-                response_findings_api.append(FindingSchema(**f_out))
-            if response_action == "BLOCK":
-                provider_response = "[BLOCKED BY RESPONSE ANALYZER]"
-
-    # 4. Persistence
-    db_request = DBRequest(
-        user_id=current_user.id,
-        destination_id=provider_used if provider_used else actual_destination_id,
-        request_hash=raw_hash,
-        raw_content_hash=raw_hash,
-        status="PROCESSED" if final_action != "FAILED" else "FAILED",
-        final_action=final_action,
-        risk_score=risk_score
-    )
-    db.add(db_request)
-    db.flush() # To get the request_id
-    
-    # Create Finding Records
-    response_findings = []
-    for f in findings:
-        db_finding = DBFinding(
-            request_id=db_request.id,
-            category=f["category"],
-            confidence=f["confidence"],
-            evidence=f["evidence"], # Already redacted by detectors
-            detector_source=f["detector_source"]
+    if action in {"ALLOW", "WARN", "SANITIZE"}:
+        routed = _route_and_analyse_response(
+            db,
+            result["evaluator"],
+            actual_destination_id,
+            result["text_to_route"],
+            current_user,
+            result["weights"],
         )
-        db.add(db_finding)
-        
-        # For the API response, exclude indices as they are internal details
-        f_out = f.copy()
-        if "start_idx" in f_out: del f_out["start_idx"]
-        if "end_idx" in f_out: del f_out["end_idx"]
-        f_out["explanation"] = get_finding_explanation(f_out["category"])
-        response_findings.append(FindingSchema(**f_out))
-        
-    # 5. Audit Logging
-    audit_log = AuditLog(
-        event_type=f"REQUEST_{final_action}",
-        actor_id=current_user.id,
-        target_id=str(db_request.id),
-        meta_data={
-            "request_id": db_request.id,
-            "user_id": current_user.id,
-            "risk_score": risk_score, 
-            "findings_count": len(findings),
-            "aggregation_breakdown": aggregation_breakdown,
-            "was_sanitized": final_action == "SANITIZE" or sanitized_content is not None,
-            "provider_used": provider_used,
-            "routing_failed": final_action == "FAILED",
-            "response_action": response_action,
-            "response_findings_count": len(response_findings_api)
-        }
-    )
-    db.add(audit_log)
-    db.commit()
+        provider_response = routed["provider_response"]
+        provider_used = routed["provider_used"]
+        response_action = routed["response_action"]
+        response_findings = routed["response_findings"]
+        routing_failed = routed.get("routing_failed", False)
+        if routing_failed:
+            action = "FAILED"
 
-    # 5.5 Webhook Alerts (Phase 14)
-    if final_action == "BLOCK" and risk_score >= 0.8:
+    if action == "APPROVAL_PENDING":
+        provider_response = "[PENDING MANUAL REVIEW]"
+
+    db_request = _persist(
+        db,
+        current_user,
+        provider_used or actual_destination_id,
+        raw_hash,
+        action,
+        result["risk_score"],
+        result["findings"],
+        {
+            "aggregation_breakdown": result["aggregation_breakdown"],
+            "was_sanitized": result["sanitized_content"] is not None,
+            "provider_used": provider_used,
+            "routing_failed": routing_failed,
+            "response_action": response_action,
+            "response_findings_count": len(response_findings),
+            "risk_thresholds": {
+                "low": result["weights"]["low_risk_threshold"],
+                "high": result["weights"]["high_risk_threshold"],
+            },
+        },
+    )
+
+    if action == "BLOCK" and result["risk_score"] >= result["weights"][
+        "high_risk_threshold"
+    ]:
         from backend.services.webhook import WebhookDispatcher
-        webhook = WebhookDispatcher()
-        webhook.dispatch_critical_alert(
+
+        WebhookDispatcher().dispatch_critical_alert(
             event_type="CRITICAL_BLOCK",
             request_id=db_request.id,
             user_id=current_user.id,
             details={
-                "risk_score": risk_score,
-                "findings": [f["category"] for f in findings]
-            }
+                "risk_score": result["risk_score"],
+                "findings": [finding["category"] for finding in result["findings"]],
+            },
         )
 
     return AnalyzeResponse(
         request_id=db_request.id,
-        final_action=final_action,
-        risk_score=risk_score,
-        findings=response_findings,
-        aggregation_breakdown=aggregation_breakdown,
-        sanitized_content=sanitized_content,
+        final_action=action,
+        risk_score=result["risk_score"],
+        findings=_to_api_findings(result["findings"]),
+        aggregation_breakdown=result["aggregation_breakdown"],
+        sanitized_content=result["sanitized_content"],
         provider_response=provider_response,
         provider_used=provider_used,
-        response_findings=response_findings_api,
-        response_action=response_action
+        response_findings=_to_api_findings(response_findings),
+        response_action=response_action,
     )
+
+
+# ---------------------------------------------------------------------------
+# File analysis
+# ---------------------------------------------------------------------------
+
 
 @router.post("/file", response_model=AnalyzeResponse)
 @rate_limit(requests_per_minute=30)
@@ -259,195 +544,142 @@ async def analyze_file(
     destination_id: int = Form(...),
     ai_model: Optional[str] = Form(None),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    actual_destination_id = _get_or_create_destination(db, ai_model, destination_id)
+    actual_destination_id = _resolve_destination(db, ai_model, destination_id)
 
-    file_content = await file.read()
-    filename = file.filename
-    
-    # 1. Pipeline Processing
+    filename = file.filename or "upload"
+    # Read one byte past the limit so oversized uploads are rejected without
+    # buffering an arbitrarily large file in memory.
+    file_content = await file.read(MAX_FILE_SIZE_BYTES + 1)
     pipeline = FileProcessingPipeline()
     extracted_text, file_hash, mime_type = pipeline.process(file_content, filename)
-    
-    # 1.5 Idempotency & Deduplication
-    five_mins_ago = datetime.now(timezone.utc) - timedelta(minutes=5)
-    cached_request = db.query(DBRequest).filter(
-        DBRequest.user_id == current_user.id,
-        DBRequest.raw_content_hash == file_hash,
-        DBRequest.created_at >= five_mins_ago,
-        DBRequest.status == "PROCESSED"
-    ).order_by(desc(DBRequest.created_at)).first()
 
+    cached_request = _cached_decision(
+        db, current_user, file_hash, actual_destination_id
+    )
     if cached_request:
-        cached_findings = db.query(DBFinding).filter(DBFinding.request_id == cached_request.id).all()
-        response_findings = [FindingSchema(
-            category=f.category, confidence=f.confidence, evidence=f.evidence, detector_source=f.detector_source,
-            explanation=get_finding_explanation(f.category)
-        ) for f in cached_findings]
-        
-        return AnalyzeResponse(
-            request_id=cached_request.id,
-            final_action=cached_request.final_action,
-            risk_score=cached_request.risk_score,
-            findings=response_findings,
-            sanitized_content=None,
-            provider_response="[CACHED RESPONSE]",
-            provider_used=cached_request.destination_id
-        )
+        cached_response = _cached_response(db, cached_request)
+        # A cached WARN or SANITIZE decision cannot be replayed safely for a
+        # file upload: re-analyze so the fail-closed BLOCK is persisted and
+        # audited instead of returning a stale, weaker decision.
+        if cached_response.final_action not in {"WARN", "SANITIZE"}:
+            return cached_response
 
-    # 2. Detection (Deterministic Layer + ML Layer)
-    findings = []
-    if extracted_text:
-        findings.extend(pii_detector.analyze(extracted_text))
-        findings.extend(secret_detector.analyze(extracted_text))
-        findings.extend(source_code_detector.analyze(extracted_text))
-        findings.extend(financial_legal_detector.analyze(extracted_text))
-        
-        # ML Classification
-        findings.extend(ml_classifier.analyze(extracted_text))
-        
-    # Calculate aggregate risk score using RiskAggregator (Phase 10)
-    risk_score, aggregation_breakdown = risk_aggregator.deduplicate_and_score(findings)
+    if not extracted_text.strip():
+        result = {
+            "findings": [
+                {
+                    "category": "UNANALYSABLE_FILE",
+                    "confidence": 1.0,
+                    "detector_source": "FILE_PIPELINE",
+                    "evidence": (
+                        "No text could be extracted from this file, so it cannot "
+                        "be inspected safely."
+                    ),
+                }
+            ],
+            "risk_score": 1.0,
+            "aggregation_breakdown": {
+                "logic": "fail_closed_empty_extraction",
+                "final_score": 1.0,
+                "categories": {},
+                "driving_category": "UNANALYSABLE_FILE",
+            },
+            "action": "BLOCK",
+            "sanitized_content": None,
+            "text_to_route": "",
+            "evaluator": PolicyEvaluator(db),
+            "weights": get_risk_weights(db),
+        }
+    else:
+        result = _analyse_text(extracted_text, current_user, db)
+    action = result["action"]
 
-    # 2.5 LangGraph Confidence Gating (Phase 9)
-    # Only invoke LLM reasoning if the deterministic/ML confidence is in the gray area
-    if 0.4 <= risk_score <= 0.8 and extracted_text:
-        agent_findings = graph_orchestrator.analyze(extracted_text)
-        findings.extend(agent_findings)
-        # Recalculate risk score
-        risk_score, aggregation_breakdown = risk_aggregator.deduplicate_and_score(findings)
+    # A file upload cannot be recalled once its bytes leave the browser. A
+    # WARN decision would still route the extracted file text to the provider
+    # and let the upload continue, and a SANITIZE decision cannot be applied to
+    # a file already selected for upload. Fail closed for both.
+    if action in {"WARN", "SANITIZE"}:
+        action = "BLOCK"
+        result["sanitized_content"] = None
+        result["text_to_route"] = ""
 
-    # 3. Policy Evaluation
-    evaluator = PolicyEvaluator(db)
-    final_action = evaluator.evaluate(findings, risk_score, current_user)
-    
-    sanitized_content = None
     provider_response = None
     provider_used = None
-
-    # 3.5 Sanitization & Verification Loop (Phase 12)
-    text_to_route = extracted_text
-    if final_action == "SANITIZE" and extracted_text:
-        sanitized_content = sanitizer.redact_text(extracted_text, findings)
-        text_to_route = sanitized_content
-        
-        # Verify sanitization worked
-        new_findings = []
-        new_findings.extend(pii_detector.analyze(sanitized_content))
-        new_findings.extend(secret_detector.analyze(sanitized_content))
-        new_findings.extend(source_code_detector.analyze(sanitized_content))
-        new_findings.extend(financial_legal_detector.analyze(sanitized_content))
-        new_findings.extend(ml_classifier.analyze(sanitized_content))
-        
-        new_risk_score, _ = risk_aggregator.deduplicate_and_score(new_findings)
-        if new_risk_score > 0.8: # If still highly risky, escalate
-            final_action = "BLOCK"
-
-    # 3.6 Route to AI Provider (Phase 13)
-    if final_action in ["ALLOW", "SANITIZE"] and text_to_route:
-        from ai_engine.router import RoutingManager
-        router_mgr = RoutingManager(db)
-        try:
-            provider_response, provider_used = router_mgr.route_request(actual_destination_id, text_to_route)
-        except Exception as e:
-            final_action = "FAILED"
-            provider_response = f"Routing failed: {str(e)}"
-
-    response_findings_api = []
     response_action = None
+    response_findings: List[Dict[str, Any]] = []
+    routing_failed = False
 
-    # 3.7 Response Analysis (Phase 15)
-    if provider_response and final_action != "FAILED":
-        resp_finds = response_detector.analyze(provider_response)
-        if resp_finds:
-            resp_risk_score, _ = risk_aggregator.deduplicate_and_score(resp_finds)
-            response_action = evaluator.evaluate(resp_finds, resp_risk_score, current_user)
-            for f in resp_finds:
-                f_out = f.copy()
-                if "start_idx" in f_out: del f_out["start_idx"]
-                if "end_idx" in f_out: del f_out["end_idx"]
-                response_findings_api.append(FindingSchema(**f_out))
-            if response_action == "BLOCK":
-                provider_response = "[BLOCKED BY RESPONSE ANALYZER]"
-
-    # 4. Persistence
-    db_request = DBRequest(
-        user_id=current_user.id,
-        destination_id=provider_used if provider_used else actual_destination_id,
-        request_hash=file_hash,
-        raw_content_hash=file_hash,
-        status="PROCESSED" if final_action != "FAILED" else "FAILED",
-        final_action=final_action,
-        risk_score=risk_score
-    )
-    db.add(db_request)
-    db.flush()
-    
-    response_findings = []
-    for f in findings:
-        db_finding = DBFinding(
-            request_id=db_request.id,
-            category=f["category"],
-            confidence=f["confidence"],
-            evidence=f["evidence"],
-            detector_source=f["detector_source"]
+    if action == "ALLOW":
+        routed = _route_and_analyse_response(
+            db,
+            result["evaluator"],
+            actual_destination_id,
+            result["text_to_route"],
+            current_user,
+            result["weights"],
         )
-        db.add(db_finding)
-        
-        # For the API response, exclude indices
-        f_out = f.copy()
-        if "start_idx" in f_out: del f_out["start_idx"]
-        if "end_idx" in f_out: del f_out["end_idx"]
-        f_out["explanation"] = get_finding_explanation(f_out["category"])
-        response_findings.append(FindingSchema(**f_out))
-        
-    # 5. Audit Logging
-    audit_log = AuditLog(
-        event_type=f"REQUEST_{final_action}",
-        actor_id=current_user.id,
-        target_id=str(db_request.id),
-        meta_data={
-            "request_id": db_request.id,
-            "user_id": current_user.id,
-            "risk_score": risk_score, 
-            "findings_count": len(findings), 
-            "filename": filename, 
-            "mime_type": mime_type,
-            "aggregation_breakdown": aggregation_breakdown,
-            "was_sanitized": final_action == "SANITIZE" or sanitized_content is not None,
-            "provider_used": provider_used,
-            "routing_failed": final_action == "FAILED",
-            "response_action": response_action,
-            "response_findings_count": len(response_findings_api)
-        }
-    )
-    db.add(audit_log)
-    db.commit()
+        provider_response = routed["provider_response"]
+        provider_used = routed["provider_used"]
+        response_action = routed["response_action"]
+        response_findings = routed["response_findings"]
+        routing_failed = routed.get("routing_failed", False)
+        if routing_failed:
+            action = "FAILED"
 
-    # 5.5 Webhook Alerts (Phase 14)
-    if final_action == "BLOCK" and risk_score >= 0.8:
+    if action == "APPROVAL_PENDING":
+        provider_response = "[PENDING MANUAL REVIEW]"
+
+    db_request = _persist(
+        db,
+        current_user,
+        provider_used or actual_destination_id,
+        file_hash,
+        action,
+        result["risk_score"],
+        result["findings"],
+        {
+            "filename": filename,
+            "mime_type": mime_type,
+            "aggregation_breakdown": result["aggregation_breakdown"],
+            "was_sanitized": result["sanitized_content"] is not None,
+            "provider_used": provider_used,
+            "routing_failed": routing_failed,
+            "response_action": response_action,
+            "response_findings_count": len(response_findings),
+            "risk_thresholds": {
+                "low": result["weights"]["low_risk_threshold"],
+                "high": result["weights"]["high_risk_threshold"],
+            },
+        },
+    )
+
+    if action == "BLOCK" and result["risk_score"] >= result["weights"][
+        "high_risk_threshold"
+    ]:
         from backend.services.webhook import WebhookDispatcher
-        webhook = WebhookDispatcher()
-        webhook.dispatch_critical_alert(
+
+        WebhookDispatcher().dispatch_critical_alert(
             event_type="CRITICAL_BLOCK",
             request_id=db_request.id,
             user_id=current_user.id,
             details={
-                "risk_score": risk_score,
-                "findings": [f["category"] for f in findings]
-            }
+                "risk_score": result["risk_score"],
+                "findings": [finding["category"] for finding in result["findings"]],
+                "filename": filename,
+            },
         )
 
     return AnalyzeResponse(
         request_id=db_request.id,
-        final_action=final_action,
-        risk_score=risk_score,
-        findings=response_findings,
-        aggregation_breakdown=aggregation_breakdown,
-        sanitized_content=sanitized_content,
+        final_action=action,
+        risk_score=result["risk_score"],
+        findings=_to_api_findings(result["findings"]),
+        aggregation_breakdown=result["aggregation_breakdown"],
+        sanitized_content=result["sanitized_content"],
         provider_response=provider_response,
         provider_used=provider_used,
-        response_findings=response_findings_api,
-        response_action=response_action
+        response_findings=_to_api_findings(response_findings),
+        response_action=response_action,
     )
