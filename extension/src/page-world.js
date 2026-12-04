@@ -16,6 +16,52 @@ if (window.__EAISG_INITIALIZED__) {
   const FILE_CHECK_TIMEOUT_MS = 30000;
   const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
+  // --- File Fingerprint Registry ---
+  // Tracks original filenames for files selected via input/drop so we can
+  // preserve them when the fetch/XHR interceptors see raw Blob uploads.
+  const fileFingerprintRegistry = new Map(); // key: "size:firstBytesBase64" -> filename
+  const FINGERPRINT_BYTES = 8192; // Read first 8KB for fingerprinting
+  const REGISTRY_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
+
+  function computeFileFingerprint(file) {
+    return new Promise((resolve) => {
+      const size = file.size;
+      const reader = new FileReader();
+      const readSize = Math.min(size, FINGERPRINT_BYTES);
+      reader.readAsArrayBuffer(file.slice(0, readSize));
+      reader.onload = () => {
+        const buffer = reader.result;
+        const bytes = new Uint8Array(buffer);
+        // Create a simple hash from first bytes + size
+        let hash = size;
+        for (let i = 0; i < bytes.length; i++) {
+          hash = ((hash << 5) - hash) + bytes[i];
+          hash |= 0; // 32-bit int
+        }
+        resolve(`${size}:${hash}`);
+      };
+      reader.onerror = () => resolve(`${size}:unknown`);
+    });
+  }
+
+  async function registerFile(file) {
+    const key = await computeFileFingerprint(file);
+    fileFingerprintRegistry.set(key, { name: file.name, timestamp: Date.now() });
+    // Cleanup old entries
+    const now = Date.now();
+    for (const [k, v] of fileFingerprintRegistry.entries()) {
+      if (now - v.timestamp > REGISTRY_MAX_AGE_MS) {
+        fileFingerprintRegistry.delete(k);
+      }
+    }
+  }
+
+  async function getOriginalFilename(blob) {
+    const key = await computeFileFingerprint(blob);
+    const entry = fileFingerprintRegistry.get(key);
+    return entry?.name;
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     if (event.data && event.data.type === 'EAISG_CHECK_RESPONSE') {
@@ -882,6 +928,10 @@ if (window.__EAISG_INITIALIZED__) {
   }
 
   function fileNameForBlob(blob) {
+    // If it's already a File with a name, keep it — this preserves the
+    // original extension so the backend validator sees a matching extension/MIME.
+    if (blob instanceof File && blob.name) return blob.name;
+
     const type = String(blob?.type || '').toLowerCase();
     if (type.includes('pdf')) return 'upload.pdf';
     if (type.includes('wordprocessingml') || type.includes('msword')) {
@@ -907,9 +957,12 @@ if (window.__EAISG_INITIALIZED__) {
     return [];
   }
 
-  function asFile(value) {
+  async function asFile(value) {
     if (value instanceof File) return value;
-    return new File([value], fileNameForBlob(value), {
+    // Try to look up original filename from registry (for raw Blob uploads)
+    const originalName = await getOriginalFilename(value);
+    const name = originalName || (value.name && typeof value.name === 'string' ? value.name : fileNameForBlob(value));
+    return new File([value], name, {
       type: value.type || 'application/octet-stream',
     });
   }
@@ -1176,6 +1229,7 @@ if (window.__EAISG_INITIALIZED__) {
       target.files.length > 0
     ) {
       for (const file of Array.from(target.files)) {
+        await registerFile(file);
         const eaisgResult = await checkFileWithEAISG(file, detectAIModel());
         const evaluation = evaluateFileResult(eaisgResult);
 
@@ -1195,6 +1249,7 @@ if (window.__EAISG_INITIALIZED__) {
       event.dataTransfer.files.length > 0
     ) {
       for (const file of Array.from(event.dataTransfer.files)) {
+        await registerFile(file);
         const eaisgResult = await checkFileWithEAISG(file, detectAIModel());
         const evaluation = evaluateFileResult(eaisgResult);
 
@@ -1242,6 +1297,7 @@ if (window.__EAISG_INITIALIZED__) {
       for (const input of fileInputs) {
         if (input.files && input.files.length > 0) {
           for (const file of Array.from(input.files)) {
+            await registerFile(file);
             const eaisgResult = await checkFileWithEAISG(file, platform);
             const evaluation = evaluateFileResult(eaisgResult);
             if (evaluation.block) {
@@ -1318,24 +1374,30 @@ if (window.__EAISG_INITIALIZED__) {
             looksLikeFileBlob(body));
         const rawBinaryBody =
           isBinaryBody(body) && isLikelyFileUploadUrl(url);
-        const uploadFiles = rawFileBody
-          ? [asFile(body)]
-          : rawBinaryBody
-            ? [
-                asFile(
-                  new Blob([body], {
-                    type:
-                      headerContentType(config?.headers) ||
-                      (resource instanceof Request
-                        ? resource.headers.get('content-type') || ''
-                        : '') ||
-                      'application/octet-stream',
-                  }),
-                ),
-              ]
-            : body instanceof FormData && !isIgnoredUrl(url)
-              ? uploadFilesFromBody(body).map(asFile)
-              : [];
+
+        let uploadFiles = [];
+        if (rawFileBody) {
+          uploadFiles = [await asFile(body)];
+        } else if (rawBinaryBody) {
+          uploadFiles = [
+            await asFile(
+              new Blob([body], {
+                type:
+                  headerContentType(config?.headers) ||
+                  (resource instanceof Request
+                    ? resource.headers.get('content-type') || ''
+                    : '') ||
+                  'application/octet-stream',
+              }),
+            ),
+          ];
+        } else if (body instanceof FormData && !isIgnoredUrl(url)) {
+          const filesFromForm = uploadFilesFromBody(body);
+          uploadFiles = [];
+          for (const f of filesFromForm) {
+            uploadFiles.push(await asFile(f));
+          }
+        }
 
         if (uploadFiles.length > 0 && !isIgnoredUrl(url)) {
           for (const file of uploadFiles) {
@@ -1475,19 +1537,26 @@ if (window.__EAISG_INITIALIZED__) {
           let nextBody = body;
           try {
             if (hasFileForm || hasRawFile || hasRawBinary) {
-              const uploadFiles = hasFileForm
-                ? uploadFilesFromBody(body).map(asFile)
-                : hasRawFile
-                  ? [asFile(body)]
-                  : [
-                      asFile(
-                        new Blob([body], {
-                          type:
-                            xhr._eaisgContentType ||
-                            'application/octet-stream',
-                        }),
-                      ),
-                    ];
+              let uploadFiles = [];
+              if (hasFileForm) {
+                const filesFromForm = uploadFilesFromBody(body);
+                uploadFiles = [];
+                for (const f of filesFromForm) {
+                  uploadFiles.push(await asFile(f));
+                }
+              } else if (hasRawFile) {
+                uploadFiles = [await asFile(body)];
+              } else {
+                uploadFiles = [
+                  await asFile(
+                    new Blob([body], {
+                      type:
+                        xhr._eaisgContentType ||
+                        'application/octet-stream',
+                    }),
+                  ),
+                ];
+              }
 
               for (const file of uploadFiles) {
                 const eaisgResult = await checkFileWithEAISG(file, platform);

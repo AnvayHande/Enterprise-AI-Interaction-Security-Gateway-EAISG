@@ -117,8 +117,16 @@ def test_sanitize_policy_redacts_and_routes(client, db_session, admin_headers, d
             "end_idx": start + len("jane@example.com"),
         }
     ]
+    sanitized_text = "My email is <PII_REDACTED>"
 
-    with _mock_findings(findings):
+    def _mock_run_detectors(input_text):
+        if input_text == text:
+            return findings
+        # For sanitized content, return no findings (redaction worked)
+        return []
+
+    with patch("backend.routes.analyze._run_detectors", side_effect=_mock_run_detectors), \
+         patch("ai_engine.agents.graph.GraphOrchestrator.analyze", return_value=[]):
         response = client.post(
             "/api/v1/analyze/prompt",
             json={"destination_id": destination.id, "prompt": text},
@@ -128,7 +136,7 @@ def test_sanitize_policy_redacts_and_routes(client, db_session, admin_headers, d
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["final_action"] == "SANITIZE"
-    assert data["sanitized_content"] == "My email is <PII_REDACTED>"
+    assert data["sanitized_content"] == sanitized_text
     assert data["provider_response"]
 
 
@@ -188,7 +196,8 @@ def test_destination_never_created_from_client_model_name(
             headers=admin_headers,
         )
 
-    assert response.status_code == 200, response.text
+    # Invalid AI model name should be rejected with 400, not create a new destination
+    assert response.status_code == 400
     assert db_session.query(AIDestination).count() == before
 
 

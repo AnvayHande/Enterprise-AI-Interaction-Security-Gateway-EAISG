@@ -1,10 +1,11 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Select } from "@/components/ui/select-native";
 import { Progress } from "@/components/ui/progress";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 
 import { api } from '../lib/api';
 import {
@@ -20,6 +21,10 @@ import {
   AlertTriangle,
   Bot,
   Clock,
+  File,
+  FileText,
+  Upload,
+  X,
 } from 'lucide-react';
 import { PolicyViolationsCard } from '../components/PolicyViolationsCard';
 
@@ -125,6 +130,7 @@ function RiskScoreDisplay({ score }: { score: number }) {
 // ─── Main Component ─────────────────────────────────────────────────────────
 
 export function Playground() {
+  const [activeTab, setActiveTab] = useState<'prompt' | 'file'>('prompt');
   const [prompt, setPrompt] = useState('');
   const [destinationId, setDestinationId] = useState<number>(1);
   const [destinations, setDestinations] = useState<Destination[]>([]);
@@ -132,6 +138,11 @@ export function Playground() {
   const [result, setResult] = useState<AnalyzeResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+
+  // File upload state
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Fetch destinations on mount
   useEffect(() => {
@@ -149,7 +160,7 @@ export function Playground() {
     fetchDestinations();
   }, []);
 
-  const handleAnalyze = useCallback(async () => {
+  const handleAnalyzePrompt = useCallback(async () => {
     if (!prompt.trim()) return;
 
     setLoading(true);
@@ -170,22 +181,116 @@ export function Playground() {
     }
   }, [prompt, destinationId]);
 
+  const handleAnalyzeFile = useCallback(async () => {
+    if (!selectedFile) {
+      setFileError('Please select a file first');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setFileError(null);
+    setResult(null);
+
+    try {
+      const data = await api.analyzeFile(selectedFile, destinationId);
+      setResult(data);
+      setHistory(prev => [
+        { prompt: `📄 ${selectedFile.name}`, result: data, timestamp: new Date() },
+        ...prev.slice(0, 4),
+      ]);
+    } catch (err: any) {
+      setFileError(err.message || 'Failed to analyze file');
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedFile, destinationId]);
+
+  const handleFileSelect = (file: File | null) => {
+    setSelectedFile(file);
+    setFileError(null);
+    if (file) {
+      // Validate file type
+      const allowedTypes = [
+        'text/plain',
+        'application/pdf',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/json',
+      ];
+      const allowedExtensions = ['.txt', '.csv', '.pdf', '.docx', '.xlsx', '.json'];
+      const ext = '.' + file.name.split('.').pop()?.toLowerCase();
+      
+      if (!allowedTypes.includes(file.type) && !allowedExtensions.includes(ext)) {
+        setFileError('Unsupported file type. Supported: PDF, Word (.docx), Excel (.xlsx), TXT, CSV, JSON');
+        setSelectedFile(null);
+        return;
+      }
+      
+      // Validate file size (20MB)
+      if (file.size > 20 * 1024 * 1024) {
+        setFileError('File size exceeds 20MB limit');
+        setSelectedFile(null);
+        return;
+      }
+    }
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    handleFileSelect(file);
+  };
+
+  const handleFileDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const file = e.dataTransfer.files[0] || null;
+    handleFileSelect(file);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+  };
+
+  const handleRemoveFile = () => {
+    setSelectedFile(null);
+    setFileError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
   const handleExampleClick = (examplePrompt: string) => {
     setPrompt(examplePrompt);
     setResult(null);
     setError(null);
+    setActiveTab('prompt');
   };
 
   const handleReset = () => {
     setPrompt('');
     setResult(null);
     setError(null);
+    setSelectedFile(null);
+    setFileError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
   };
 
   const handleHistoryClick = (item: HistoryItem) => {
     setPrompt(item.prompt);
     setResult(item.result);
     setError(null);
+    setActiveTab(item.prompt.startsWith('📄 ') ? 'file' : 'prompt');
+  };
+
+  // Format file size
+  const formatFileSize = (bytes: number) => {
+    if (bytes === 0) return '0 Bytes';
+    const k = 1024;
+    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   };
 
   return (
@@ -194,109 +299,222 @@ export function Playground() {
       <div>
         <h2 className="text-2xl font-bold tracking-tight flex items-center gap-2">
           <Shield className="w-6 h-6 text-primary" />
-          Prompt Playground
+          Playground
         </h2>
         <p className="text-muted-foreground mt-1">
-          Send prompts through the Gateway and see how the security engine analyzes them in real time.
+          Test the Gateway by sending prompts or uploading files for security analysis.
         </p>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Left Column: Input */}
         <div className="lg:col-span-2 space-y-4">
-          {/* Example Prompts */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm font-medium flex items-center gap-2">
-                <Zap className="w-4 h-4 text-amber-500" />
-                Quick Examples
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-                {EXAMPLE_PROMPTS.map((ex, i) => (
-                  <button
-                    key={i}
-                    onClick={() => handleExampleClick(ex.prompt)}
-                    className="group relative text-left p-3 rounded-lg border border-border bg-card hover:bg-muted/50 hover:border-primary/30 transition-all duration-200 cursor-pointer"
-                  >
-                    <span className="text-sm font-medium block">{ex.label}</span>
-                    <span className="text-xs text-muted-foreground mt-1 block leading-tight">{ex.description}</span>
-                    <ChevronRight className="w-3 h-3 absolute top-3 right-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" />
-                  </button>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
+          {/* Tabs */}
+          <Tabs value={activeTab} onValueChange={setActiveTab as (value: string) => void}>
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="prompt">
+                <FileText className="w-4 h-4 mr-2" /> Prompt
+              </TabsTrigger>
+              <TabsTrigger value="file">
+                <File className="w-4 h-4 mr-2" /> File Upload
+              </TabsTrigger>
+            </TabsList>
 
-          {/* Prompt Input */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm font-medium">Prompt Input</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <Textarea
-                id="prompt-input"
-                placeholder="Type or paste a prompt to analyze..."
-                value={prompt}
-                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setPrompt(e.target.value)}
-                className="min-h-[160px] font-mono text-sm resize-y"
-                onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                    handleAnalyze();
-                  }
-                }}
-              />
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-3">
-                  <label htmlFor="destination-select" className="text-sm text-muted-foreground whitespace-nowrap">
-                    AI Destination:
-                  </label>
-                  <Select
-                    id="destination-select"
-                    value={destinationId}
-                    onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setDestinationId(Number(e.target.value))}
-                    className="w-48"
-                  >
-                    {destinations.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name} ({d.provider})
-                      </option>
+            {/* Prompt Tab */}
+            <TabsContent value="prompt" className="space-y-4">
+              {/* Example Prompts */}
+              <Card>
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-sm font-medium flex items-center gap-2">
+                    <Zap className="w-4 h-4 text-amber-500" />
+                    Quick Examples
+                  </CardTitle>
+                </CardHeader>
+                <CardContent>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                    {EXAMPLE_PROMPTS.map((ex, i) => (
+                      <button
+                        key={i}
+                        onClick={() => handleExampleClick(ex.prompt)}
+                        className="group relative text-left p-3 rounded-lg border border-border bg-card hover:bg-muted/50 hover:border-primary/30 transition-all duration-200 cursor-pointer"
+                      >
+                        <span className="text-sm font-medium block">{ex.label}</span>
+                        <span className="text-xs text-muted-foreground mt-1 block leading-tight">{ex.description}</span>
+                        <ChevronRight className="w-3 h-3 absolute top-3 right-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" />
+                      </button>
                     ))}
-                    {destinations.length === 0 && (
-                      <option value={1}>Default (ID: 1)</option>
-                    )}
-                  </Select>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={handleReset} disabled={loading}>
-                    <RotateCcw className="w-4 h-4 mr-1" /> Clear
-                  </Button>
-                  <Button onClick={handleAnalyze} disabled={loading || !prompt.trim()} size="sm">
-                    {loading ? (
-                      <Loader2 className="w-4 h-4 mr-1 animate-spin" />
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Prompt Input */}
+              <Card>
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-sm font-medium">Prompt Input</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <Textarea
+                    id="prompt-input"
+                    placeholder="Type or paste a prompt to analyze..."
+                    value={prompt}
+                    onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setPrompt(e.target.value)}
+                    className="min-h-[160px] font-mono text-sm resize-y"
+                    onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+                      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                        handleAnalyzePrompt();
+                      }
+                    }}
+                  />
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                      <label htmlFor="destination-select" className="text-sm text-muted-foreground whitespace-nowrap">
+                        AI Destination:
+                      </label>
+                      <Select
+                        id="destination-select"
+                        value={destinationId}
+                        onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setDestinationId(Number(e.target.value))}
+                        className="w-48"
+                      >
+                        {destinations.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} ({d.provider})
+                          </option>
+                        ))}
+                        {destinations.length === 0 && (
+                          <option value={1}>Default (ID: 1)</option>
+                        )}
+                      </Select>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={handleReset} disabled={loading}>
+                        <RotateCcw className="w-4 h-4 mr-1" /> Clear
+                      </Button>
+                      <Button onClick={handleAnalyzePrompt} disabled={loading || !prompt.trim()} size="sm">
+                        {loading ? (
+                          <Loader2 className="w-4 h-4 mr-1 animate-spin" />
+                        ) : (
+                          <Send className="w-4 h-4 mr-1" />
+                        )}
+                        {loading ? 'Analyzing...' : 'Analyze'}
+                      </Button>
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Press <kbd className="px-1.5 py-0.5 bg-muted rounded text-xs font-mono">Ctrl+Enter</kbd> to submit
+                  </p>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {/* File Upload Tab */}
+            <TabsContent value="file" className="space-y-4">
+              <Card>
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-sm font-medium flex items-center gap-2">
+                    <Upload className="w-4 h-4 text-sky-500" />
+                    File Upload
+                  </CardTitle>
+                  <CardDescription>
+                    Upload a file to analyze its content for sensitive information. Supported formats: PDF, Word (.docx), Excel (.xlsx), TXT, CSV, JSON. Max size: 20MB.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {/* Drop Zone */}
+                  <div
+                    className={`border-2 border-dashed rounded-lg p-8 text-center transition-colors ${
+                      selectedFile
+                        ? 'border-green-500 bg-green-500/5'
+                        : 'border-border hover:border-primary/50 hover:bg-muted/30'
+                    }`}
+                    onDrop={handleFileDrop}
+                    onDragOver={handleDragOver}
+                  >
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      id="file-upload"
+                      className="hidden"
+                      accept=".txt,.csv,.pdf,.docx,.xlsx,.json"
+                      onChange={handleFileInputChange}
+                      disabled={loading}
+                    />
+                    {selectedFile ? (
+                      <div className="space-y-4">
+                        <div className="flex items-center justify-center gap-4 p-4 bg-background rounded-lg border">
+                          <File className="w-10 h-10 text-primary" />
+                          <div className="text-left">
+                            <p className="font-medium">{selectedFile.name}</p>
+                            <p className="text-sm text-muted-foreground">
+                              {formatFileSize(selectedFile.size)} • {selectedFile.type || 'Unknown type'}
+                            </p>
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={handleRemoveFile}
+                            disabled={loading}
+                          >
+                            <X className="w-4 h-4" />
+                          </Button>
+                        </div>
+                        <Button
+                          onClick={handleAnalyzeFile}
+                          disabled={loading || !selectedFile}
+                          className="w-full sm:w-auto"
+                        >
+                          {loading ? (
+                            <>
+                              <Loader2 className="w-4 h-4 mr-1 animate-spin" />
+                              Analyzing...
+                            </>
+                          ) : (
+                            <>
+                              <Upload className="w-4 h-4 mr-1" />
+                              Analyze File
+                            </>
+                          )}
+                        </Button>
+                      </div>
                     ) : (
-                      <Send className="w-4 h-4 mr-1" />
+                      <div className="space-y-3">
+                        <Upload className="w-12 h-12 text-muted-foreground mx-auto" />
+                        <p className="text-lg font-medium">Drag & drop a file here, or click to browse</p>
+                        <p className="text-sm text-muted-foreground">
+                          Supported: PDF, DOCX, XLSX, TXT, CSV, JSON (max 20MB)
+                        </p>
+                        <Button
+                          variant="outline"
+                          onClick={() => fileInputRef.current?.click()}
+                          disabled={loading}
+                        >
+                          <Upload className="w-4 h-4 mr-1" />
+                          Browse Files
+                        </Button>
+                      </div>
                     )}
-                    {loading ? 'Analyzing...' : 'Analyze'}
-                  </Button>
-                </div>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Press <kbd className="px-1.5 py-0.5 bg-muted rounded text-xs font-mono">Ctrl+Enter</kbd> to submit
-              </p>
-            </CardContent>
-          </Card>
+                  </div>
+
+                  {/* File Error */}
+                  {fileError && (
+                    <div className="p-4 rounded-lg border border-destructive/50 bg-destructive/5 text-destructive text-sm">
+                      {fileError}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
 
           {/* Error State */}
-          {error && (
+          {(error || fileError) && (
             <Card className="border-destructive/50 bg-destructive/5">
               <CardContent className="pt-6">
                 <div className="flex items-center gap-2 text-destructive">
                   <ShieldX className="w-5 h-5" />
                   <span className="font-medium">Analysis Failed</span>
                 </div>
-                <p className="text-sm mt-2 text-muted-foreground">{error}</p>
+                <p className="text-sm mt-2 text-muted-foreground">{error || fileError}</p>
               </CardContent>
             </Card>
           )}

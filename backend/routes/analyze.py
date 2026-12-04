@@ -109,7 +109,7 @@ def _run_detectors(text: str) -> List[Dict[str, Any]]:
 
 
 def _normalise_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Drop informational SAFE labels, clamp confidence, and mask raw PII evidence."""
+    """Drop informational SAFE labels, clamp confidence. Keep raw evidence for UI display."""
     normalised: List[Dict[str, Any]] = []
     for finding in findings:
         category = str(finding.get("category", "UNKNOWN")).upper()
@@ -122,9 +122,6 @@ def _normalise_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         # The LLM must not be trusted to avoid echoing the prompt.
         if finding.get("detector_source") == "LANGGRAPH_AGENT":
             evidence = f"LLM reasoning flagged this content as {category}."
-        elif category.startswith("PII_"):
-            # Mask raw PII evidence before it reaches logs/DB/API.
-            evidence = sanitizer.mask_evidence(evidence, category)
         elif isinstance(evidence, str) and len(evidence) > 300:
             # Detector evidence is a short redacted snippet, never a dump of
             # the user's content.

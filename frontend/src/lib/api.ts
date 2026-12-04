@@ -192,6 +192,17 @@ export const api = {
       body: JSON.stringify({ prompt, destination_id: destinationId, ai_model: aiModel }),
     }),
 
+  analyzeFile: (file: File, destinationId: number, aiModel?: string) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('destination_id', String(destinationId));
+    if (aiModel) formData.append('ai_model', aiModel);
+    return request<any>('/analyze/file', {
+      method: 'POST',
+      body: formData,
+    });
+  },
+
   // Dashboard Overview
   getOverviewStats: (days: number = 7) =>
     request<any>(`/dashboard/overview?days=${days}`),

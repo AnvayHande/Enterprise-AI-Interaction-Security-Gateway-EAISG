@@ -18,7 +18,10 @@ class RegexSecretDetector:
             "PRIVATE_KEY_HEADER": r"-----BEGIN (RSA|OPENSSH|DSA|EC|PGP) PRIVATE KEY-----",
             "GITHUB_TOKEN": r"(?i)gh[p|u|s|r]_[A-Za-z0-9_]{36}",
             "SLACK_TOKEN": r"xox[baprs]-[0-9]{10,13}-[a-zA-Z0-9]{24}",
-            "GENERIC_API_KEY_CONTEXT": r"(?i)(api[_\s-]?key).{0,30}[a-zA-Z0-9]{8,}"
+            "GENERIC_API_KEY_CONTEXT": r"(?i)(api[_\s-]?key).{0,30}[a-zA-Z0-9]{8,}",
+            # PII patterns
+            "US_SSN": r"\b\d{3}-\d{2}-\d{4}\b",
+            "EMAIL_ADDRESS": r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b",
         }
         
         # Explicit allowlist for known-safe dummy placeholders only
