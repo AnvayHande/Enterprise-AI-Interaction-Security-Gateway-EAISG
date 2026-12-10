@@ -52,22 +52,22 @@ Acceptance: `pip install -r requirements.txt` works on a clean Linux container, 
 
 Goal: close the easiest ways to slip sensitive data past detection.
 
-- [ ] `regex_secret.py`: fix the allowlist so it compares the whole token exactly, not as a substring (`password=your_api_key_here_Rn4$kP9z` must still be flagged).
-- [ ] `regex_secret.py`: precompile all patterns. Add `\b` and remove `(?i)` from `AWS_ACCESS_KEY`. Make `_validate_aws_key` actually validate (prefix and length).
-- [ ] `regex_secret.py`: match full PEM blocks (`-----BEGIN ... PRIVATE KEY-----` through `END`) including plain `PRIVATE KEY` (PKCS8) and `ENCRYPTED PRIVATE KEY`, so SANITIZE removes the body too.
-- [ ] `regex_secret.py`: bound the email regex quantifiers (`{1,64}@...{1,255}`) to prevent ReDoS. Add a test with a 100k-character string without `@` that finishes in under 1 second.
-- [ ] `presidio_pii.py`: replace the substring check in `_DISABLED_PERSON_VALUES` with exact whole-value matching (names like Williams, Andrew, Amrit, Ana, Ed must not be ignored).
-- [ ] `presidio_pii.py`: make score thresholds and disabled entities configurable per entity (default PHONE_NUMBER and EMAIL_ADDRESS to enabled, or admin-configurable). Lower the global 0.9 threshold per entity type.
-- [ ] Add an input-normalization step before all detectors: Unicode NFKC, strip zero-width and control characters, map non-ASCII digits to ASCII, collapse spaces between single characters. Run detectors on the normalized text and keep an offset map so SANITIZE still works.
-- [ ] Add decoding passes: find base64/hex/URL-encoded blobs (length-bounded), decode, and re-scan.
-- [ ] Add a `family` field to findings (PII, CREDENTIALS, SOURCE_CODE, FINANCIAL, LEGAL, OTHER) and map every detector and ML category to a family. Aggregate and match policies by family or category prefix so ML `CREDENTIALS` and regex `AWS_ACCESS_KEY` are treated as the same family.
-- [ ] `file_processor/extractors.py`: stop truncating at 500k chars before scanning. Scan in chunks, or block files over the limit (fail closed).
-- [ ] Detect text encoding (use `charset-normalizer`); reject undecodable files instead of decoding with `errors="replace"`.
-- [ ] DOCX: also read headers, footers, comments, footnotes, endnotes. XLSX: read cell comments and hidden sheets; do not drop formulas that have no cached value. PDF: if a page has no extractable text, treat as unanalysable (block or flag).
-- [ ] `validator.py`: handle `text/csv`, code MIME types (`text/x-python`, etc.), and `.md`/`.log` safely, or document that they are rejected.
-- [ ] LLM reasoning layer: add `timeout` (8s) and `max_retries=1` to `ChatOpenAI`. Redact already-detected spans before sending text to the LLM, and truncate input. Make it opt-in via a setting.
-- [ ] If the LLM layer is unavailable in the gray-risk band, apply a configurable fail-closed action (REVIEW or BLOCK) instead of falling through to WARN. Update `docs/DEMO_SCENARIOS.md` to match.
-- [ ] Verify the joblib model before loading (compare a stored SHA-256).
+- [x] `regex_secret.py`: fix the allowlist so it compares the whole token exactly, not as a substring (`password=your_api_key_here_Rn4$kP9z` must still be flagged).
+- [x] `regex_secret.py`: precompile all patterns. Add `\b` and remove `(?i)` from `AWS_ACCESS_KEY`. Make `_validate_aws_key` actually validate (prefix and length).
+- [x] `regex_secret.py`: match full PEM blocks (`-----BEGIN ... PRIVATE KEY-----` through `END`) including plain `PRIVATE KEY` (PKCS8) and `ENCRYPTED PRIVATE KEY`, so SANITIZE removes the body too.
+- [x] `regex_secret.py`: bound the email regex quantifiers (`{1,64}@...{1,255}`) to prevent ReDoS. Add a test with a 100k-character string without `@` that finishes in under 1 second.
+- [x] `presidio_pii.py`: replace the substring check in `_DISABLED_PERSON_VALUES` with exact whole-value matching (names like Williams, Andrew, Amrit, Ana, Ed must not be ignored).
+- [x] `presidio_pii.py`: make score thresholds and disabled entities configurable per entity (default PHONE_NUMBER and EMAIL_ADDRESS to enabled, or admin-configurable). Lower the global 0.9 threshold per entity type.
+- [x] Add an input-normalization step before all detectors: Unicode NFKC, strip zero-width and control characters, map non-ASCII digits to ASCII, collapse spaces between single characters. Run detectors on the normalized text and keep an offset map so SANITIZE still works.
+- [x] Add decoding passes: find base64/hex/URL-encoded blobs (length-bounded), decode, and re-scan.
+- [x] Add a `family` field to findings (PII, CREDENTIALS, SOURCE_CODE, FINANCIAL, LEGAL, OTHER) and map every detector and ML category to a family. Aggregate and match policies by family or category prefix so ML `CREDENTIALS` and regex `AWS_ACCESS_KEY` are treated as the same family.
+- [x] `file_processor/extractors.py`: stop truncating at 500k chars before scanning. Scan in chunks, or block files over the limit (fail closed).
+- [x] Detect text encoding (use `charset-normalizer`); reject undecodable files instead of decoding with `errors="replace"`.
+- [x] DOCX: also read headers, footers, comments, footnotes, endnotes. XLSX: read cell comments and hidden sheets; do not drop formulas that have no cached value. PDF: if a page has no extractable text, treat as unanalysable (block or flag).
+- [x] `validator.py`: handle `text/csv`, code MIME types (`text/x-python`, etc.), and `.md`/`.log` safely, or document that they are rejected.
+- [x] LLM reasoning layer: add `timeout` (8s) and `max_retries=1` to `ChatOpenAI`. Redact already-detected spans before sending text to the LLM, and truncate input. Make it opt-in via a setting.
+- [x] If the LLM layer is unavailable in the gray-risk band, apply a configurable fail-closed action (REVIEW or BLOCK) instead of falling through to WARN. Update `docs/DEMO_SCENARIOS.md` to match.
+- [x] Verify the joblib model before loading (compare a stored SHA-256).
 
 Acceptance: new unit tests for each bypass (spaced-out key, zero-width characters, full-width digits, base64 key, PKCS8 key, allowlist-suffix trick, names like "Williams"/"Andrew", padded 600k-char file with a secret at the end, UTF-16 file) all produce a finding or a block.
 

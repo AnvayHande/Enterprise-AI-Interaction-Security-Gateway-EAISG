@@ -1,6 +1,8 @@
 import re
 from typing import List, Dict, Any
 
+from ai_engine.families import get_family
+
 class SourceCodeDetector:
     def __init__(self):
         # Very basic heuristics for the MVP
@@ -36,11 +38,13 @@ class SourceCodeDetector:
             # Confidence tiered: 1 match = low, 2 = med, 3+ = high
             confidence = 0.5 if match_count == 1 else 0.7 if match_count == 2 else 0.95
             
-            findings.append({
+            finding = {
                 "category": "SOURCE_CODE",
                 "confidence": confidence,
                 "detector_source": "HEURISTIC",
                 "evidence": f"Matched patterns: {', '.join(matched_patterns[:3])}"
-            })
+            }
+            finding["family"] = get_family("SOURCE_CODE")
+            findings.append(finding)
             
         return findings

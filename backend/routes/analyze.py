@@ -14,6 +14,7 @@ from ai_engine.detectors.presidio_pii import PresidioPIIDetector
 from ai_engine.detectors.regex_secret import RegexSecretDetector
 from ai_engine.detectors.response_detector import ResponseDetector
 from ai_engine.detectors.source_code import SourceCodeDetector
+from ai_engine.normalizer import normalize_and_find_blobs
 from ai_engine.sanitizer import Sanitizer
 from backend.middleware.rate_limiter import rate_limit
 from backend.schemas.analyze import AnalyzeResponse, FindingSchema, PromptAnalyzeRequest
@@ -99,12 +100,42 @@ def _resolve_destination(
 
 
 def _run_detectors(text: str) -> List[Dict[str, Any]]:
+    """
+    Run all detectors on normalized text and decoded blobs.
+    Returns findings with adjusted offsets for the original text.
+    """
     findings: List[Dict[str, Any]] = []
-    findings.extend(pii_detector.analyze(text))
-    findings.extend(secret_detector.analyze(text))
-    findings.extend(source_code_detector.analyze(text))
-    findings.extend(financial_legal_detector.analyze(text))
-    findings.extend(ml_classifier.analyze(text))
+    
+    # Normalize text and find encoded blobs
+    normalized_text, offset_map, decoded_blobs = normalize_and_find_blobs(text)
+    
+    # Run detectors on normalized text
+    for detector in [pii_detector, secret_detector, source_code_detector, 
+                     financial_legal_detector, ml_classifier]:
+        det_findings = detector.analyze(normalized_text)
+        # Map offsets back to original text
+        for finding in det_findings:
+            start_idx = finding.get("start_idx")
+            end_idx = finding.get("end_idx")
+            if start_idx is not None and end_idx is not None:
+                # Map through offset_map
+                if start_idx < len(offset_map):
+                    finding["start_idx"] = offset_map[start_idx]
+                if end_idx <= len(offset_map):
+                    finding["end_idx"] = offset_map[end_idx - 1] + 1
+        findings.extend(det_findings)
+    
+    # Also scan decoded blobs
+    for decoded_text, blob_start, blob_end in decoded_blobs:
+        for detector in [pii_detector, secret_detector, source_code_detector,
+                         financial_legal_detector, ml_classifier]:
+            blob_findings = detector.analyze(decoded_text)
+            for finding in blob_findings:
+                # Adjust offsets to point to the blob in original text
+                finding["start_idx"] = blob_start
+                finding["end_idx"] = blob_end
+            findings.extend(blob_findings)
+    
     return findings
 
 
@@ -141,9 +172,9 @@ def _normalise_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return normalised
 
 
-def _agent_findings(text: str) -> List[Dict[str, Any]]:
+def _agent_findings(text: str, existing_findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     try:
-        return _normalise_findings(graph_orchestrator.analyze(text))
+        return _normalise_findings(graph_orchestrator.analyze(text, existing_findings))
     except Exception:
         # The LLM layer is optional; failure must not change the deterministic
         # decision or leak exception text into the response.
@@ -177,12 +208,20 @@ def _analyse_text(
 
     # The optional LLM is only consulted in the ambiguous band.
     if include_agent and low <= risk_score <= high:
-        agent_findings = _agent_findings(text)
+        agent_findings = _agent_findings(text, findings)
         if agent_findings:
             findings.extend(agent_findings)
             risk_score, breakdown = risk_aggregator.deduplicate_and_score(
                 findings, weights
             )
+        else:
+            # LLM unavailable or disabled in gray-risk band: apply fail-closed action
+            # Configurable via risk_weights: llm_fail_closed_action (REVIEW or BLOCK)
+            fail_closed_action = weights.get("llm_fail_closed_action", "REVIEW")
+            if fail_closed_action == "BLOCK":
+                action = "BLOCK"
+            else:
+                action = "REVIEW"  # Default to REVIEW
 
     evaluator = PolicyEvaluator(
         db, low_risk_threshold=low, high_risk_threshold=high

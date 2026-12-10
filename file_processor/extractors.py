@@ -6,12 +6,34 @@ from xml.etree import ElementTree as ET
 
 import openpyxl
 import pdfplumber
+from charset_normalizer import from_bytes
 from fastapi import HTTPException
 
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 logger = logging.getLogger(__name__)
 
-MAX_EXTRACTED_CHARS = 500_000
+# Remove hard truncation limit - scan in chunks or fail closed
+# MAX_EXTRACTED_CHARS = 500_000  # REMOVED
+
+# Legacy OLE2 compound-file signature used by .doc, .xls and encrypted
+# Office documents.  These are NOT ZIP packages, so they can never be read
+# by python-docx / openpyxl.
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+# Relationship type suffixes for the main document part.  Word can emit the
+# transitional ("schemas.openxmlformats.org") or Strict ("purl.oclc.org")
+# variant; we accept both.
+_MAIN_DOC_REL_SUFFIXES = ("/officeDocument",)
+
+# Also include headers, footers, footnotes, endnotes, comments
+_WORD_REL_SUFFIXES = (
+    "/officeDocument",
+    "/header",
+    "/footer",
+    "/footnotes",
+    "/endnotes",
+    "/comments",
+)
 
 # Legacy OLE2 compound-file signature used by .doc, .xls and encrypted
 # Office documents.  These are NOT ZIP packages, so they can never be read
@@ -85,6 +107,42 @@ def _find_main_document_part(zf: zipfile.ZipFile, names: List[str]) -> Optional[
     return None
 
 
+def _find_all_word_parts(zf: zipfile.ZipFile, names: List[str]) -> List[str]:
+    """Find all Word parts (document, headers, footers, footnotes, endnotes, comments)."""
+    parts = []
+    
+    # Main document
+    main_part = _find_main_document_part(zf, names)
+    if main_part:
+        parts.append(main_part)
+    
+    # Find all related parts via relationships
+    if "_rels/.rels" in names:
+        try:
+            root = ET.fromstring(zf.read("_rels/.rels"))
+            for rel in root:
+                rel_type = rel.get("Type", "")
+                if rel_type.endswith(_WORD_REL_SUFFIXES):
+                    target = (rel.get("Target") or "").lstrip("/")
+                    if target and target in names and target not in parts:
+                        parts.append(target)
+        except ET.ParseError:
+            logger.warning("Could not parse _rels/.rels in DOCX package")
+    
+    # Also check for header/footer/footnote/endnote/comment parts directly
+    for name in names:
+        lowered = name.lower()
+        if (
+            lowered.startswith("word/")
+            and lowered.endswith(".xml")
+            and any(keyword in lowered for keyword in ["header", "footer", "footnote", "endnote", "comment"])
+            and name not in parts
+        ):
+            parts.append(name)
+    
+    return parts
+
+
 def _docx_xml_to_text(xml_bytes: bytes) -> str:
     """Extract readable text from a WordprocessingML document part.
 
@@ -147,8 +205,8 @@ def _extract_docx_text(file_content: bytes, filename: str) -> str:
     try:
         with zipfile.ZipFile(io.BytesIO(file_content)) as zf:
             names = zf.namelist()
-            main_part = _find_main_document_part(zf, names)
-            if not main_part:
+            parts = _find_all_word_parts(zf, names)
+            if not parts:
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -158,7 +216,19 @@ def _extract_docx_text(file_content: bytes, filename: str) -> str:
                         "Document (*.docx)."
                     ),
                 )
-            return _docx_xml_to_text(zf.read(main_part))
+            
+            all_text = []
+            for part in parts:
+                try:
+                    xml_bytes = zf.read(part)
+                    text = _docx_xml_to_text(xml_bytes)
+                    if text.strip():
+                        all_text.append(text)
+                except ET.ParseError:
+                    logger.warning(f"Could not parse DOCX part: {part}")
+                    continue
+            
+            return "\n\n".join(all_text)
     except zipfile.BadZipFile as exc:
         logger.warning("DOCX is not a valid ZIP package: %s", exc)
         raise HTTPException(
@@ -186,9 +256,19 @@ def _extract_xlsx_text(file_content: bytes) -> str:
     def _load_and_extract(data_only: bool) -> str:
         workbook = openpyxl.load_workbook(io.BytesIO(file_content), data_only=data_only)
         text_parts: List[str] = []
+        
+        # Include all sheets, including hidden ones
         for sheet in workbook.worksheets:
-            for row in sheet.iter_rows(values_only=True):
-                row_texts = [str(cell) for cell in row if cell is not None]
+            # Check if sheet is hidden (0=visible, 1=hidden, 2=very hidden)
+            # We still extract from hidden sheets for security scanning
+            for row in sheet.iter_rows(values_only=False):  # Need cell objects for comments
+                row_texts = []
+                for cell in row:
+                    if cell.value is not None:
+                        row_texts.append(str(cell.value))
+                    # Also extract cell comments
+                    if cell.comment:
+                        row_texts.append(f"[COMMENT: {cell.comment.text}]")
                 if row_texts:
                     text_parts.append(" ".join(row_texts))
         return "\n".join(text_parts)
@@ -216,11 +296,19 @@ def _extract_xlsx_text(file_content: bytes) -> str:
 def _extract_pdf_text(file_content: bytes) -> str:
     try:
         text_parts: List[str] = []
+        unreadable_pages = 0
         with pdfplumber.open(io.BytesIO(file_content)) as pdf:
-            for page in pdf.pages:
+            for i, page in enumerate(pdf.pages):
                 page_text = page.extract_text()
                 if page_text:
                     text_parts.append(page_text)
+                else:
+                    unreadable_pages += 1
+                    logger.warning(f"PDF page {i+1} has no extractable text (may be scanned/image-only)")
+        
+        if unreadable_pages > 0:
+            text_parts.append(f"\n[WARNING: {unreadable_pages} page(s) had no extractable text - may be scanned or image-only]")
+        
         return "\n".join(text_parts)
     except Exception as exc:  # noqa: BLE001 - pdfplumber raises many types
         logger.warning("PDF could not be read: %s", exc)
@@ -240,9 +328,23 @@ class FileExtractor:
         file_content: bytes, mime_type: str, filename: str = "upload"
     ) -> str:
         try:
-            if mime_type in {"text/plain", "application/json"}:
-                text = file_content.decode("utf-8", errors="replace")
-
+            # Text-based files: detect encoding with charset-normalizer
+            if mime_type in {
+                "text/plain", "application/json", "text/csv",
+                "text/x-python", "text/x-javascript", "text/x-typescript",
+                "text/x-java", "text/x-c", "text/x-cpp", "text/x-go",
+                "text/x-rust", "text/x-ruby", "text/x-php", "text/x-sql",
+                "text/markdown", "text/x-log", "application/x-yaml",
+            } or mime_type.startswith("text/"):
+                result = from_bytes(file_content)
+                best = result.best()
+                if best is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Could not detect text encoding. File may be binary or corrupted."
+                    )
+                text = str(best)
+            
             elif mime_type == "application/pdf":
                 text = _extract_pdf_text(file_content)
 
@@ -277,12 +379,17 @@ class FileExtractor:
                 ),
             ) from exc
 
-        if len(text) > MAX_EXTRACTED_CHARS:
-            logger.warning(
-                "Extracted text truncated from %s to %s characters",
-                len(text),
-                MAX_EXTRACTED_CHARS,
+        # No truncation - scan full content or fail closed for extremely large files
+        # This prevents bypasses where secrets are placed after the truncation point
+        # If file is extremely large (>10MB text), reject it
+        MAX_TEXT_SIZE = 10_000_000  # 10MB
+        if len(text) > MAX_TEXT_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Extracted text exceeds maximum allowed size ({MAX_TEXT_SIZE} chars). "
+                    "File is too large to scan safely."
+                ),
             )
-            text = text[:MAX_EXTRACTED_CHARS]
 
         return text

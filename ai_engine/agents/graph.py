@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 class AgentState(TypedDict):
     text: str
     findings: List[Dict[str, Any]]
+    existing_findings: List[Dict[str, Any]]
     status: str
 
 
@@ -30,7 +31,7 @@ class GraphOrchestrator:
         """Invoke the reasoning agent, degrading gracefully if it is unavailable."""
         logger.info("Invoking LLM reasoning agent...")
         try:
-            findings = self.reasoning_agent.invoke(state["text"])
+            findings = self.reasoning_agent.invoke(state["text"], state.get("existing_findings", []))
             return {"findings": findings, "status": "COMPLETED"}
         except Exception as exc:
             # Do not fabricate a risk finding on failure, and never leak the
@@ -38,8 +39,13 @@ class GraphOrchestrator:
             logger.error("LangGraph reasoning failed: %s", exc)
             return {"findings": [], "status": "FAILED"}
 
-    def analyze(self, text: str) -> List[Dict[str, Any]]:
-        initial_state = {"text": text, "findings": [], "status": "INITIALIZED"}
+    def analyze(self, text: str, existing_findings: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        initial_state = {
+            "text": text, 
+            "findings": [], 
+            "existing_findings": existing_findings or [],
+            "status": "INITIALIZED"
+        }
         try:
             final_state = self.graph.invoke(initial_state)
             return final_state.get("findings", [])

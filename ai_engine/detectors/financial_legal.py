@@ -1,6 +1,8 @@
 import re
 from typing import List, Dict, Any
 
+from ai_engine.families import get_family
+
 class FinancialLegalDetector:
     def __init__(self):
         self.financial_keywords = [
@@ -41,12 +43,14 @@ class FinancialLegalDetector:
                 
         if fin_matches:
             confidence = min(0.95, 0.5 + 0.1 * len(fin_matches))
-            findings.append({
+            finding = {
                 "category": "FINANCIAL_DATA",
                 "confidence": confidence,
                 "detector_source": "KEYWORD",
                 "evidence": f"Matched keywords: {', '.join(fin_matches[:3])}"
-            })
+            }
+            finding["family"] = get_family("FINANCIAL_DATA")
+            findings.append(finding)
             
         # Legal
         leg_matches = []
@@ -57,11 +61,13 @@ class FinancialLegalDetector:
                 
         if leg_matches:
             confidence = min(0.95, 0.5 + 0.1 * len(leg_matches))
-            findings.append({
+            finding = {
                 "category": "LEGAL_DATA",
                 "confidence": confidence,
                 "detector_source": "KEYWORD",
                 "evidence": f"Matched keywords: {', '.join(leg_matches[:3])}"
-            })
+            }
+            finding["family"] = get_family("LEGAL_DATA")
+            findings.append(finding)
             
         return findings
