@@ -75,9 +75,9 @@ Acceptance: new unit tests for each bypass (spaced-out key, zero-width character
 
 ## Phase 3: Performance and denial-of-service protection
 
-- [ ] Stop blocking the event loop: make analyze endpoints plain `def` (FastAPI runs them in a threadpool) and implement the rate limiter as a dependency, or wrap blocking calls in `run_in_threadpool`. `analyze_file` must not run blocking extraction/scanning inside `async def`.
-- [ ] Run cheap detectors first (regex/secrets). If a hard-block category matches with high confidence, skip Presidio and ML.
-- [ ] Load Presidio lazily and consider `en_core_web_md`/`sm`; disable unused spaCy pipes; chunk very long text.
+- [x] Stop blocking the event loop: make analyze endpoints plain `def` (FastAPI runs them in a threadpool) and implement the rate limiter as a dependency, or wrap blocking calls in `run_in_threadpool`. `analyze_file` must not run blocking extraction/scanning inside `async def`.
+- [x] Run cheap detectors first (regex/secrets). If a hard-block category matches with high confidence, skip Presidio and ML.
+- [x] Load Presidio lazily and consider `en_core_web_md`/`sm`; disable unused spaCy pipes; chunk very long text.
 - [ ] Merge keyword lists in `financial_legal.py` into one precompiled alternation. Precompile everything in `source_code.py`.
 - [ ] ZIP and XML safety in `extractors.py`: use `defusedxml`; cap total uncompressed size and compression ratio; cap PDF pages and XLSX rows/cells; stop extraction early at the limit.
 - [ ] Cap findings stored and returned per request (aggregate duplicates, for example "37 emails").
@@ -87,7 +87,7 @@ Acceptance: new unit tests for each bypass (spaced-out key, zero-width character
 - [ ] Combine dashboard overview queries and cache for a few seconds.
 - [ ] Metrics middleware: use the route template (`request.scope["route"].path`) as the label, not the raw path, to avoid unbounded Prometheus cardinality.
 - [ ] Replace the thread-per-alert webhook with a bounded queue and worker. Add an HMAC signature header.
-- [ ] Rate limiter: bound memory (evict old keys), key by user ID, and note Redis for multi-worker setups.
+- [x] Rate limiter: bound memory (evict old keys), key by user ID, and note Redis for multi-worker setups.
 - [ ] Frontend: server-side pagination and filtering for requests, lazy-load routes (`React.lazy`), pause polling when the tab is hidden.
 
 Acceptance: a load test with valid auth stays within the SLOs in `docs/PERFORMANCE_AND_CAPACITY.md`; a single huge or malicious input cannot stall other requests.

@@ -99,9 +99,22 @@ def _resolve_destination(
     )
 
 
+# Hard-block categories that should skip expensive detectors if found with high confidence
+HARD_BLOCK_CATEGORIES = {
+    "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY", "STRIPE_API_KEY", "GITHUB_TOKEN", "SLACK_TOKEN",
+    "PRIVATE_KEY", "JWT_TOKEN", "GENERIC_BEARER_TOKEN",
+    "US_SSN", "CREDIT_CARD",
+}
+
+from ai_engine.allowlist import contains_allowlisted
+
+
 def _run_detectors(text: str) -> List[Dict[str, Any]]:
     """
     Run all detectors on normalized text and decoded blobs.
+    Runs cheap detectors first; if hard-block category found with high confidence,
+    skips expensive detectors (Presidio, ML).
     Returns findings with adjusted offsets for the original text.
     """
     findings: List[Dict[str, Any]] = []
@@ -109,29 +122,54 @@ def _run_detectors(text: str) -> List[Dict[str, Any]]:
     # Normalize text and find encoded blobs
     normalized_text, offset_map, decoded_blobs = normalize_and_find_blobs(text)
     
-    # Run detectors on normalized text
-    for detector in [pii_detector, secret_detector, source_code_detector, 
-                     financial_legal_detector, ml_classifier]:
+    # Check allowlist first - if text contains only allowlisted values, skip expensive detectors
+    if contains_allowlisted(normalized_text):
+        # Still run cheap detectors to catch any non-allowlisted content
+        pass
+    
+    # Phase 1: Run cheap detectors first (regex, source_code, financial_legal)
+    cheap_detectors = [secret_detector, source_code_detector, financial_legal_detector]
+    for detector in cheap_detectors:
         det_findings = detector.analyze(normalized_text)
         # Map offsets back to original text
         for finding in det_findings:
             start_idx = finding.get("start_idx")
             end_idx = finding.get("end_idx")
             if start_idx is not None and end_idx is not None:
-                # Map through offset_map
                 if start_idx < len(offset_map):
                     finding["start_idx"] = offset_map[start_idx]
                 if end_idx <= len(offset_map):
                     finding["end_idx"] = offset_map[end_idx - 1] + 1
         findings.extend(det_findings)
     
-    # Also scan decoded blobs
+    # Check if any hard-block category found with high confidence
+    should_skip_expensive = any(
+        f.get("category", "").upper() in HARD_BLOCK_CATEGORIES 
+        and f.get("confidence", 0) >= 0.95
+        for f in findings
+    )
+    
+    # Phase 2: Run expensive detectors (Presidio, ML) only if no hard-block found
+    if not should_skip_expensive:
+        expensive_detectors = [pii_detector, ml_classifier]
+        for detector in expensive_detectors:
+            det_findings = detector.analyze(normalized_text)
+            for finding in det_findings:
+                start_idx = finding.get("start_idx")
+                end_idx = finding.get("end_idx")
+                if start_idx is not None and end_idx is not None:
+                    if start_idx < len(offset_map):
+                        finding["start_idx"] = offset_map[start_idx]
+                    if end_idx <= len(offset_map):
+                        finding["end_idx"] = offset_map[end_idx - 1] + 1
+            findings.extend(det_findings)
+    
+    # Also scan decoded blobs (always run all detectors on blobs as they're smaller)
     for decoded_text, blob_start, blob_end in decoded_blobs:
         for detector in [pii_detector, secret_detector, source_code_detector,
                          financial_legal_detector, ml_classifier]:
             blob_findings = detector.analyze(decoded_text)
             for finding in blob_findings:
-                # Adjust offsets to point to the blob in original text
                 finding["start_idx"] = blob_start
                 finding["end_idx"] = blob_end
             findings.extend(blob_findings)
@@ -575,7 +613,7 @@ def analyze_prompt(
 
 @router.post("/file", response_model=AnalyzeResponse)
 @rate_limit(requests_per_minute=30)
-async def analyze_file(
+def analyze_file(
     file: UploadFile = File(...),
     destination_id: int = Form(...),
     ai_model: Optional[str] = Form(None),
@@ -587,7 +625,7 @@ async def analyze_file(
     filename = file.filename or "upload"
     # Read one byte past the limit so oversized uploads are rejected without
     # buffering an arbitrarily large file in memory.
-    file_content = await file.read(MAX_FILE_SIZE_BYTES + 1)
+    file_content = file.file.read(MAX_FILE_SIZE_BYTES + 1)
     pipeline = FileProcessingPipeline()
     extracted_text, file_hash, mime_type = pipeline.process(file_content, filename)
 

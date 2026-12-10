@@ -1,8 +1,12 @@
+import logging
 from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 from typing import List, Dict, Any, Optional
 
 from ai_engine.families import get_family
+from ai_engine.allowlist import is_allowlisted, contains_allowlisted
+
+logger = logging.getLogger(__name__)
 
 # Entity types disabled because they generate excessive false positives on
 # technical/academic/administrative content (dates, days, holidays, locations,
@@ -66,23 +70,55 @@ class PresidioPIIDetector:
         locales: List[str] = ["en"],
         disabled_entities: Optional[set] = None,
         entity_thresholds: Optional[Dict[str, float]] = None,
+        model_name: str = "en_core_web_sm",  # Use smaller model for speed
     ):
         self.locales = locales
         # Allow customization of disabled entities and thresholds
         self.disabled_entities = disabled_entities if disabled_entities is not None else _DEFAULT_DISABLED_ENTITIES
         self.entity_thresholds = entity_thresholds if entity_thresholds is not None else _DEFAULT_ENTITY_THRESHOLDS
+        self.model_name = model_name
+        
+        # Lazy initialization - analyzer created on first use
+        self._analyzer = None
 
-        # Setting up the analyzer engine with proper NLP engine
-        nlp_engine = NlpEngineProvider().create_engine()
-        registry = RecognizerRegistry()
-        registry.load_predefined_recognizers()
+    def _get_analyzer(self):
+        """Lazy-load the analyzer engine."""
+        if self._analyzer is None:
+            # Configure NLP engine with smaller model and disabled pipes
+            nlp_config = {
+                "nlp_engine_name": "spacy",
+                "models": [{"lang_code": "en", "model_name": self.model_name}],
+            }
+            # Disable unused spaCy pipes for speed
+            # We only need tok2vec, tagger, parser, ner for PII detection
+            from presidio_analyzer.nlp_engine import NlpEngineProvider
+            nlp_engine = NlpEngineProvider(nlp_configuration=nlp_config).create_engine()
+            
+            # Disable unused pipes in the spaCy model
+            for lang_code, nlp in nlp_engine.nlp.items():
+                if hasattr(nlp, 'disable_pipes'):
+                    # Keep only essential pipes for NER
+                    pipes_to_disable = [
+                        pipe for pipe in nlp.pipe_names 
+                        if pipe not in {"tok2vec", "tagger", "parser", "ner", "attribute_ruler", "lemmatizer"}
+                    ]
+                    if pipes_to_disable:
+                        nlp.disable_pipes(*pipes_to_disable)
+            
+            registry = RecognizerRegistry()
+            registry.load_predefined_recognizers()
 
-        # Example: Add custom context for US_SSN
-        ssn_recognizer = registry.get_recognizers(language="en", entities=["US_SSN"])
-        if ssn_recognizer:
-            ssn_recognizer[0].context = ["social security", "ssn", "social"]
+            # Example: Add custom context for US_SSN
+            ssn_recognizer = registry.get_recognizers(language="en", entities=["US_SSN"])
+            if ssn_recognizer:
+                ssn_recognizer[0].context = ["social security", "ssn", "social"]
 
-        self.analyzer = AnalyzerEngine(nlp_engine=nlp_engine, registry=registry)
+            self._analyzer = AnalyzerEngine(nlp_engine=nlp_engine, registry=registry)
+        return self._analyzer
+
+    @property
+    def analyzer(self):
+        return self._get_analyzer()
 
     def analyze(self, text: str, min_confidence: float = 0.7) -> List[Dict[str, Any]]:
         findings = []
@@ -109,11 +145,31 @@ class PresidioPIIDetector:
                 entity_threshold = self.entity_thresholds.get(result.entity_type, 0.7)
                 if result.score < entity_threshold:
                     continue
+                
+                evidence = text[result.start:result.end]
+                logger.debug(f"Presidio found: entity={result.entity_type}, evidence='{evidence}', score={result.score}")
+                # Check global allowlist (exact match and substring match for known examples)
+                # Also check if any allowlisted value appears in the evidence
+                if is_allowlisted(evidence) or contains_allowlisted(evidence):
+                    logger.debug(f"Skipping allowlisted evidence: {evidence}")
+                    continue
+                # Additional check: if the evidence contains an AWS example key, allow it
+                # This handles cases where Presidio detects a larger entity containing the key
+                from ai_engine.allowlist import ALLOWLIST
+                skip = False
+                for allowed in ALLOWLIST:
+                    if allowed.upper() in evidence.upper():
+                        logger.debug(f"Allowlisted value '{allowed}' found in evidence '{evidence}', skipping")
+                        skip = True
+                        break
+                if skip:
+                    continue
+                
                 finding = {
                     "category": f"PII_{result.entity_type}",
                     "confidence": result.score,
                     "detector_source": "PRESIDIO",
-                    "evidence": text[result.start:result.end],
+                    "evidence": evidence,
                     "start_idx": result.start,
                     "end_idx": result.end
                 }
