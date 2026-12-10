@@ -1,4 +1,4 @@
-import { useState, useEffect, type ReactNode } from 'react';
+import { useState, useEffect, type ReactNode, Component, type ErrorInfo } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { DashboardLayout } from './components/layout/DashboardLayout';
 import { Overview } from './pages/Overview';
@@ -19,6 +19,43 @@ export interface CurrentUser {
   role: string;
   department_id?: number | null;
   department_name?: string;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  error?: Error;
+}
+
+class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    console.error('ErrorBoundary caught an error:', error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="p-12 text-center space-y-4 bg-card rounded-lg border max-w-md mx-auto mt-12">
+          <p className="text-destructive font-medium text-sm">
+            Something went wrong. Please refresh the page.
+          </p>
+          <details className="text-left text-xs text-muted-foreground max-h-60 overflow-auto p-4 bg-muted rounded">
+            <summary>Error details</summary>
+            <pre>{this.state.error?.toString()}</pre>
+          </details>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function RequireRole({
@@ -48,6 +85,7 @@ function App() {
     return !!localStorage.getItem('access_token');
   });
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
     const handleAuthExpired = () => {
@@ -63,6 +101,7 @@ function App() {
   useEffect(() => {
     if (!isAuthenticated) {
       setCurrentUser(null);
+      setAuthError(null);
       return;
     }
 
@@ -70,12 +109,22 @@ function App() {
     api
       .getCurrentUser()
       .then((user) => {
-        if (!cancelled) setCurrentUser(user);
-      })
-      .catch(() => {
         if (!cancelled) {
-          setIsAuthenticated(false);
-          setCurrentUser(null);
+          setCurrentUser(user);
+          setAuthError(null);
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          const status = err?.response?.status;
+          if (status === 401) {
+            setIsAuthenticated(false);
+            setCurrentUser(null);
+            setAuthError(null);
+          } else {
+            // Network error or 5xx - show retry state, don't log out
+            setAuthError('Failed to verify session. Check your connection and try again.');
+          }
         }
       });
 
@@ -98,9 +147,33 @@ function App() {
     return <LoginPage onSuccess={handleLoginSuccess} />;
   }
 
+  if (authError) {
+    return (
+      <BrowserRouter>
+        <ErrorBoundary>
+          <div className="p-12 text-center space-y-4 bg-card rounded-lg border max-w-md mx-auto mt-12">
+            <p className="text-destructive font-medium text-sm">{authError}</p>
+            <button
+              className="px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
+              onClick={() => {
+                setAuthError(null);
+                // Trigger re-fetch by toggling isAuthenticated
+                setIsAuthenticated(false);
+                setTimeout(() => setIsAuthenticated(true), 0);
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        </ErrorBoundary>
+      </BrowserRouter>
+    );
+  }
+
   return (
     <BrowserRouter>
-      <Routes>
+      <ErrorBoundary>
+        <Routes>
         <Route
           path="/"
           element={<DashboardLayout onLogout={handleLogout} currentUser={currentUser} />}
@@ -144,6 +217,7 @@ function App() {
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      </ErrorBoundary>
     </BrowserRouter>
   );
 }

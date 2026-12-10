@@ -85,7 +85,7 @@ def get_requests(
             "final_action": request.final_action,
             "risk_score": request.risk_score,
             "created_at": (
-                request.created_at.replace(tzinfo=timezone.utc)
+                request.created_at.astimezone(timezone.utc)
                 if request.created_at
                 else None
             ),
@@ -208,7 +208,7 @@ def get_critical_requests(
             "final_action": request.final_action,
             "risk_score": request.risk_score,
             "created_at": (
-                request.created_at.replace(tzinfo=timezone.utc)
+                request.created_at.astimezone(timezone.utc)
                 if request.created_at
                 else None
             ),

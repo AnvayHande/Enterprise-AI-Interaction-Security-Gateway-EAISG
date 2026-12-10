@@ -181,10 +181,10 @@ export function Requests() {
                   </TableCell>
                   <TableCell>{req.ai_model || req.destination_id}</TableCell>
                   <TableCell>{new Date(req.created_at).toLocaleString()}</TableCell>
-                  <TableCell>{req.risk_score.toFixed(2)}</TableCell>
+                  <TableCell>{(req.risk_score ?? 0).toFixed(2)}</TableCell>
                   <TableCell className="text-right">
-                    <Badge variant={req.final_action === 'BLOCK' || req.final_action === 'FAILED' ? 'destructive' : req.final_action === 'SANITIZE' ? 'default' : req.final_action === 'WARN' || req.final_action === 'APPROVAL_PENDING' ? 'secondary' : 'outline'}>
-                      {req.final_action}
+                    <Badge variant={(req.final_action ?? 'UNKNOWN') === 'BLOCK' || (req.final_action ?? 'UNKNOWN') === 'FAILED' ? 'destructive' : (req.final_action ?? 'UNKNOWN') === 'SANITIZE' ? 'default' : (req.final_action ?? 'UNKNOWN') === 'WARN' || (req.final_action ?? 'UNKNOWN') === 'APPROVAL_PENDING' ? 'secondary' : 'outline'}>
+                      {req.final_action ?? 'UNKNOWN'}
                     </Badge>
                   </TableCell>
                   <TableCell className="text-right">
@@ -227,12 +227,12 @@ export function Requests() {
                 </div>
                 <div>
                   <p className="font-semibold text-muted-foreground">Risk Score</p>
-                  <p>{selectedRequest.risk_score.toFixed(2)}</p>
+                  <p>{(selectedRequest.risk_score ?? 0).toFixed(2)}</p>
                 </div>
                 <div>
                   <p className="font-semibold text-muted-foreground">Final Action</p>
-                  <Badge variant={selectedRequest.final_action === 'BLOCK' || selectedRequest.final_action === 'FAILED' ? 'destructive' : selectedRequest.final_action === 'SANITIZE' ? 'default' : selectedRequest.final_action === 'WARN' || selectedRequest.final_action === 'APPROVAL_PENDING' ? 'secondary' : 'outline'}>
-                    {selectedRequest.final_action}
+                  <Badge variant={(selectedRequest.final_action ?? 'UNKNOWN') === 'BLOCK' || (selectedRequest.final_action ?? 'UNKNOWN') === 'FAILED' ? 'destructive' : (selectedRequest.final_action ?? 'UNKNOWN') === 'SANITIZE' ? 'default' : (selectedRequest.final_action ?? 'UNKNOWN') === 'WARN' || (selectedRequest.final_action ?? 'UNKNOWN') === 'APPROVAL_PENDING' ? 'secondary' : 'outline'}>
+                    {selectedRequest.final_action ?? 'UNKNOWN'}
                   </Badge>
                 </div>
               </div>

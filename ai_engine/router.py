@@ -43,8 +43,15 @@ class RoutingManager:
         Returns a tuple of (response_text, actual_destination_id_used).
         """
         current_dest_id = destination_id
+        visited = set()
         
         while current_dest_id:
+            if current_dest_id in visited:
+                raise RuntimeError(
+                    f"Cycle detected in fallback chain starting at destination {destination_id}."
+                )
+            visited.add(current_dest_id)
+
             destination = (
                 self.db.query(AIDestination)
                 .filter(AIDestination.id == current_dest_id)

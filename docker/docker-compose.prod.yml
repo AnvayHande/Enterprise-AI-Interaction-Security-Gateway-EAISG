@@ -32,8 +32,8 @@ services:
       - FAIL_OPEN_ON_SCANNER_DOWN=false
       - ESCALATION_WEBHOOK_URL=${ESCALATION_WEBHOOK_URL:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -15,6 +15,7 @@ from security.auth import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    hash_refresh_token,
     verify_password,
 )
 from security.dependencies import get_current_user
@@ -79,10 +80,11 @@ def login_for_access_token(
 
     access_token = create_access_token({"sub": user.username, "role": user.role})
     refresh_token = create_refresh_token({"sub": user.username})
+    refresh_token_hash = hash_refresh_token(refresh_token)
 
     db_session = DBSession(
         user_id=user.id,
-        refresh_token=refresh_token,
+        refresh_token=refresh_token_hash,
         expires_at=datetime.now(timezone.utc)
         + timedelta(days=settings.refresh_token_expire_days),
     )
@@ -105,9 +107,10 @@ def refresh_access_token(payload: RefreshRequest, db: Session = Depends(get_db))
             detail="Invalid refresh token",
         )
 
+    refresh_token_hash = hash_refresh_token(payload.refresh_token)
     db_session = (
         db.query(DBSession)
-        .filter(DBSession.refresh_token == payload.refresh_token)
+        .filter(DBSession.refresh_token == refresh_token_hash)
         .first()
     )
     if not db_session:
@@ -141,8 +144,9 @@ def refresh_access_token(payload: RefreshRequest, db: Session = Depends(get_db))
 
 @router.post("/logout")
 def logout(refresh_token: str, db: Session = Depends(get_db)):
+    refresh_token_hash = hash_refresh_token(refresh_token)
     db_session = (
-        db.query(DBSession).filter(DBSession.refresh_token == refresh_token).first()
+        db.query(DBSession).filter(DBSession.refresh_token == refresh_token_hash).first()
     )
     if db_session:
         db.delete(db_session)

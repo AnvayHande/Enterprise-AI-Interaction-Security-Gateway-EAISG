@@ -159,13 +159,15 @@ class PolicyManager:
         self.db.refresh(policy)
         return policy
 
-    def delete_policy(self, policy_id: int) -> Policy:
+    def delete_policy(self, policy_id: int) -> Dict[str, Any]:
         policy = self.db.get(Policy, policy_id)
         if not policy:
             raise LookupError("Policy not found")
+        # Return the info needed for audit before deleting
+        policy_info = {"name": policy.name, "action": policy.action}
         self.db.delete(policy)
         self.db.commit()
-        return policy
+        return policy_info
 
     def simulate(
         self, conditions: Dict[str, Any], action: str, lookback_days: int = 7

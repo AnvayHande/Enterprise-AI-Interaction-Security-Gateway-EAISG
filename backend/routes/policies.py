@@ -204,7 +204,7 @@ def delete_policy(
 ):
     manager = PolicyManager(db)
     try:
-        policy = manager.delete_policy(policy_id)
+        policy_info = manager.delete_policy(policy_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -213,7 +213,7 @@ def delete_policy(
         current_user,
         "POLICY_DELETED",
         policy_id,
-        {"name": policy.name, "action": policy.action},
+        policy_info,
     )
     db.commit()
     return {"status": "success", "message": "Policy deleted"}

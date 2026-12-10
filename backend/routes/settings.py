@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from core.risk_settings import clean_risk_weights, get_risk_weights
-from database.models import AIDestination, AuditLog, Department, SystemSetting, User
+from database.models import AIDestination, AuditLog, Department, SystemSetting, User, Session as DBSession
 from database.session import get_db
 from security.auth import get_password_hash
 from security.dependencies import get_current_user, require_role
@@ -61,6 +61,26 @@ def _active_admin_count(db: Session) -> int:
     )
 
 
+def _would_create_fallback_cycle(db: Session, destination_id: int, new_fallback_id: Optional[int]) -> bool:
+    """Check if setting fallback_destination_id would create a cycle."""
+    if not new_fallback_id or new_fallback_id == destination_id:
+        return new_fallback_id == destination_id
+    
+    visited = set()
+    current_id = new_fallback_id
+    while current_id:
+        if current_id == destination_id:
+            return True
+        if current_id in visited:
+            return True
+        visited.add(current_id)
+        current = db.get(AIDestination, current_id)
+        if not current:
+            break
+        current_id = current.fallback_destination_id
+    return False
+
+
 # --- AI Destinations ---
 
 
@@ -94,6 +114,8 @@ def create_destination(
         AIDestination, fallback_destination_id
     ):
         raise HTTPException(status_code=400, detail="Fallback destination not found")
+    # Note: cycle check for create happens after flush when we have the ID.
+    # We'll check after creating the destination object.
 
     destination = AIDestination(
         name=name,
@@ -106,6 +128,11 @@ def create_destination(
     )
     db.add(destination)
     db.flush()
+    
+    if _would_create_fallback_cycle(db, destination.id, fallback_destination_id):
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Fallback configuration would create a cycle")
+
     _audit(
         db,
         current_user,
@@ -161,6 +188,8 @@ def update_destination(
         fallback = payload["fallback_destination_id"]
         if fallback and not db.get(AIDestination, fallback):
             raise HTTPException(status_code=400, detail="Fallback destination not found")
+        if _would_create_fallback_cycle(db, destination_id, fallback):
+            raise HTTPException(status_code=400, detail="Fallback configuration would create a cycle")
         destination.fallback_destination_id = fallback
 
     if "base_url" in payload:
@@ -192,8 +221,16 @@ def delete_destination(
     if not destination:
         raise HTTPException(status_code=404, detail="Destination not found")
 
+    name = destination.name
     try:
         db.delete(destination)
+        _audit(
+            db,
+            current_user,
+            "DESTINATION_DELETED",
+            destination_id,
+            {"name": name},
+        )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -202,14 +239,6 @@ def delete_destination(
             detail="Destination is in use and cannot be deleted",
         ) from exc
 
-    _audit(
-        db,
-        current_user,
-        "DESTINATION_DELETED",
-        destination_id,
-        {"name": destination.name},
-    )
-    db.commit()
     return {"status": "success", "message": "Destination deleted"}
 
 
@@ -384,17 +413,20 @@ def delete_user(
             status_code=400, detail="At least one active admin is required"
         )
 
-    username = user.username
-    db.delete(user)
+    # Deactivate instead of hard delete to preserve audit history and avoid FK issues.
+    user.is_active = False
+    # Revoke all sessions for this user.
+    db.query(DBSession).filter(DBSession.user_id == user_id).delete()
+    
     _audit(
         db,
         current_user,
-        "USER_DELETED",
+        "USER_DEACTIVATED",
         user_id,
-        {"username": username},
+        {"username": user.username},
     )
     db.commit()
-    return {"status": "success", "message": f"User {username} deleted"}
+    return {"status": "success", "message": f"User {user.username} deactivated"}
 
 
 # --- Departments ---

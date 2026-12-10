@@ -168,7 +168,7 @@ export function Overview() {
                   <div key={event.id} className="flex items-center space-x-4 rounded-md border p-4">
                     <div className="flex-1 space-y-1">
                       <p className="text-sm font-medium leading-none">
-                        Request Blocked (Risk: {event.risk_score.toFixed(2)})
+                        Request Blocked (Risk: {(event.risk_score ?? 0).toFixed(2)})
                       </p>
                       <p className="text-sm text-muted-foreground">
                         User ID {event.user_id} &bull; {new Date(event.created_at).toLocaleString()}

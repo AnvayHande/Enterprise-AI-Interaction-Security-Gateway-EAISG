@@ -1,4 +1,5 @@
 from database.models import Session as DBSession
+from security.auth import hash_refresh_token
 
 
 def test_login_and_me(client, admin_user):
@@ -65,7 +66,7 @@ def test_refresh_token_issue_and_revocation(client, admin_user, db_session):
 
     stored = (
         db_session.query(DBSession)
-        .filter(DBSession.refresh_token == tokens["refresh_token"])
+        .filter(DBSession.refresh_token == hash_refresh_token(tokens["refresh_token"]))
         .first()
     )
     assert stored is not None

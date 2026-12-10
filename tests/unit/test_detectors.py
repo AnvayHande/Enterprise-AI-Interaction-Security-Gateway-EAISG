@@ -31,7 +31,8 @@ def test_presidio_pii_detector():
         text = "My phone number is 212-555-1234 and email is john.doe@example.com."
         findings = detector.analyze(text)
         categories = [f["category"] for f in findings]
-        assert "PHONE_NUMBER" in categories or "EMAIL_ADDRESS" in categories
+        # Presidio returns PII_ prefixed categories
+        assert "PII_PHONE_NUMBER" in categories or "PII_EMAIL_ADDRESS" in categories
     except Exception as e:
         pytest.skip(f"Presidio not properly initialized or models missing: {e}")
 
