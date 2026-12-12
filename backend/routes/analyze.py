@@ -17,7 +17,7 @@ from ai_engine.detectors.source_code import SourceCodeDetector
 from ai_engine.normalizer import normalize_and_find_blobs
 from ai_engine.sanitizer import Sanitizer
 from backend.middleware.rate_limiter import rate_limit
-from backend.schemas.analyze import AnalyzeResponse, FindingSchema, PromptAnalyzeRequest
+from backend.schemas.analyze import AnalyzeResponse, EmployeeAnalyzeResponse, EmployeeFindingSchema, FindingSchema, PromptAnalyzeRequest
 from backend.utils.explanations import get_finding_explanation
 from core.risk_settings import get_risk_weights
 from database.config import settings
@@ -230,10 +230,42 @@ def _to_api_findings(findings: List[Dict[str, Any]]) -> List[FindingSchema]:
     return output
 
 
+def _to_employee_findings(findings: List[Dict[str, Any]]) -> List[EmployeeFindingSchema]:
+    """Create minimal findings for employee responses (no evidence, no offsets)."""
+    output: List[EmployeeFindingSchema] = []
+    for finding in findings:
+        output.append(EmployeeFindingSchema(
+            category=finding.get("category", "UNKNOWN"),
+            detector_source=finding.get("detector_source", "UNKNOWN"),
+        ))
+    return output
+
+
+def _get_employee_reason(action: str, findings: List[Dict[str, Any]]) -> str:
+    """Generate a generic reason for employees based on action and findings."""
+    if action == "BLOCK":
+        if findings:
+            categories = {f.get("category", "UNKNOWN") for f in findings}
+            return f"Request blocked due to detected sensitive content: {', '.join(sorted(categories))}"
+        return "Request blocked due to high risk score"
+    elif action == "REVIEW":
+        return "Request pending manual review"
+    elif action == "SANITIZE":
+        return "Request sanitized to remove sensitive content"
+    elif action == "WARN":
+        if findings:
+            categories = {f.get("category", "UNKNOWN") for f in findings}
+            return f"Warning: potential sensitive content detected ({', '.join(sorted(categories))})"
+        return "Request allowed with warning"
+    else:  # ALLOW
+        return "Request allowed"
+
+
 def _analyse_text(
     text: str,
     user: User,
     db: Session,
+    destination: Optional[AIDestination] = None,
     *,
     include_agent: bool = True,
 ) -> Dict[str, Any]:
@@ -264,7 +296,7 @@ def _analyse_text(
     evaluator = PolicyEvaluator(
         db, low_risk_threshold=low, high_risk_threshold=high
     )
-    action = evaluator.evaluate(findings, risk_score, user)
+    action = evaluator.evaluate(findings, risk_score, user, destination)
 
     sanitized_content: Optional[str] = None
     text_to_route = text
@@ -561,7 +593,8 @@ def analyze_prompt(
         if cached_response.final_action != "SANITIZE":
             return cached_response
 
-    result = _analyse_text(payload.prompt, current_user, db)
+    destination = db.get(AIDestination, actual_destination_id)
+    result = _analyse_text(payload.prompt, current_user, db, destination)
     action = result["action"]
 
     provider_response = None
@@ -627,18 +660,35 @@ def analyze_prompt(
             },
         )
 
-    return AnalyzeResponse(
-        request_id=db_request.id,
-        final_action=action,
-        risk_score=result["risk_score"],
-        findings=_to_api_findings(result["findings"]),
-        aggregation_breakdown=result["aggregation_breakdown"],
-        sanitized_content=result["sanitized_content"],
-        provider_response=provider_response,
-        provider_used=provider_used,
-        response_findings=_to_api_findings(response_findings),
-        response_action=response_action,
-    )
+    # Return role-appropriate response
+    is_admin_or_analyst = current_user.role.upper() in {"ADMIN", "ANALYST"}
+    if is_admin_or_analyst:
+        return AnalyzeResponse(
+            request_id=db_request.id,
+            final_action=action,
+            risk_score=result["risk_score"],
+            findings=_to_api_findings(result["findings"]),
+            aggregation_breakdown=result["aggregation_breakdown"],
+            sanitized_content=result["sanitized_content"],
+            provider_response=provider_response,
+            provider_used=provider_used,
+            response_findings=_to_api_findings(response_findings),
+            response_action=response_action,
+        )
+    else:
+        # Employee: minimal response with generic reason
+        return EmployeeAnalyzeResponse(
+            request_id=db_request.id,
+            final_action=action,
+            risk_score=result["risk_score"],
+            findings=_to_employee_findings(result["findings"]),
+            reason=_get_employee_reason(action, result["findings"]),
+            sanitized_content=result["sanitized_content"],
+            provider_response=provider_response,
+            provider_used=provider_used,
+            response_findings=_to_employee_findings(response_findings),
+            response_action=response_action,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -676,33 +726,28 @@ def analyze_file(
             return cached_response
 
     if not extracted_text.strip():
-        result = {
-            "findings": [
-                {
-                    "category": "UNANALYSABLE_FILE",
-                    "confidence": 1.0,
-                    "detector_source": "FILE_PIPELINE",
-                    "evidence": (
-                        "No text could be extracted from this file, so it cannot "
-                        "be inspected safely."
-                    ),
-                }
-            ],
-            "risk_score": 1.0,
-            "aggregation_breakdown": {
-                "logic": "fail_closed_empty_extraction",
-                "final_score": 1.0,
-                "categories": {},
-                "driving_category": "UNANALYSABLE_FILE",
-            },
-            "action": "BLOCK",
-            "sanitized_content": None,
-            "text_to_route": "",
-            "evaluator": PolicyEvaluator(db),
-            "weights": get_risk_weights(db),
+        destination = db.get(AIDestination, actual_destination_id)
+        result = _analyse_text("", current_user, db, destination)
+        result["findings"] = [{
+            "category": "UNANALYSABLE_FILE",
+            "confidence": 1.0,
+            "detector_source": "FILE_PIPELINE",
+            "evidence": (
+                "No text could be extracted from this file, so it cannot "
+                "be inspected safely."
+            ),
+        }]
+        result["risk_score"] = 1.0
+        result["aggregation_breakdown"] = {
+            "logic": "fail_closed_empty_extraction",
+            "final_score": 1.0,
+            "categories": {},
+            "driving_category": "UNANALYSABLE_FILE",
         }
+        result["action"] = "BLOCK"
     else:
-        result = _analyse_text(extracted_text, current_user, db)
+        destination = db.get(AIDestination, actual_destination_id)
+        result = _analyse_text(extracted_text, current_user, db, destination)
     action = result["action"]
 
     # A file upload cannot be recalled once its bytes leave the browser. A
@@ -780,15 +825,31 @@ def analyze_file(
             },
         )
 
-    return AnalyzeResponse(
-        request_id=db_request.id,
-        final_action=action,
-        risk_score=result["risk_score"],
-        findings=_to_api_findings(result["findings"]),
-        aggregation_breakdown=result["aggregation_breakdown"],
-        sanitized_content=result["sanitized_content"],
-        provider_response=provider_response,
-        provider_used=provider_used,
-        response_findings=_to_api_findings(response_findings),
-        response_action=response_action,
-    )
+    # Return role-appropriate response
+    is_admin_or_analyst = current_user.role.upper() in {"ADMIN", "ANALYST"}
+    if is_admin_or_analyst:
+        return AnalyzeResponse(
+            request_id=db_request.id,
+            final_action=action,
+            risk_score=result["risk_score"],
+            findings=_to_api_findings(result["findings"]),
+            aggregation_breakdown=result["aggregation_breakdown"],
+            sanitized_content=result["sanitized_content"],
+            provider_response=provider_response,
+            provider_used=provider_used,
+            response_findings=_to_api_findings(response_findings),
+            response_action=response_action,
+        )
+    else:
+        return EmployeeAnalyzeResponse(
+            request_id=db_request.id,
+            final_action=action,
+            risk_score=result["risk_score"],
+            findings=_to_employee_findings(result["findings"]),
+            reason=_get_employee_reason(action, result["findings"]),
+            sanitized_content=result["sanitized_content"],
+            provider_response=provider_response,
+            provider_used=provider_used,
+            response_findings=_to_employee_findings(response_findings),
+            response_action=response_action,
+        )

@@ -19,6 +19,12 @@ class FindingSchema(BaseModel):
     end_idx: Optional[int] = None
 
 
+class EmployeeFindingSchema(BaseModel):
+    """Minimal finding info for employees - no evidence or offsets."""
+    category: str
+    detector_source: str
+
+
 class AnalyzeResponse(BaseModel):
     request_id: int
     final_action: str
@@ -29,4 +35,18 @@ class AnalyzeResponse(BaseModel):
     provider_response: Optional[str] = None
     provider_used: Optional[int] = None
     response_findings: List[FindingSchema] = Field(default_factory=list)
+    response_action: Optional[str] = None
+
+
+class EmployeeAnalyzeResponse(BaseModel):
+    """Minimal response for employees - action + generic reason only."""
+    request_id: int
+    final_action: str
+    risk_score: float
+    findings: List[EmployeeFindingSchema]
+    reason: str
+    sanitized_content: Optional[str] = None
+    provider_response: Optional[str] = None
+    provider_used: Optional[int] = None
+    response_findings: List[EmployeeFindingSchema] = Field(default_factory=list)
     response_action: Optional[str] = None

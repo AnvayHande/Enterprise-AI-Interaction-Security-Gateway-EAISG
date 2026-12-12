@@ -152,10 +152,12 @@ def test_review_policy_creates_pending_request(client, db_session, admin_headers
     )
     db_session.commit()
 
+    # Use lower confidence so default action is not BLOCK (deny-overrides)
+    # With confidence 0.6, risk_score will be below high threshold
     findings = [
         {
             "category": "CREDENTIALS",
-            "confidence": 0.9,
+            "confidence": 0.6,
             "detector_source": "TEST",
             "evidence": "redacted",
         }

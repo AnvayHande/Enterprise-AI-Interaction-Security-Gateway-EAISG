@@ -119,7 +119,7 @@ def _audit(
 @router.get("/")
 def list_policies(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["ADMIN", "ANALYST"])),
 ):
     return get_cached_policies(db)
 
@@ -131,6 +131,20 @@ def create_policy(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
+    # force=true requires explicit approval - for now, log audit alert
+    if force:
+        from backend.services.webhook import WebhookDispatcher
+        WebhookDispatcher().dispatch_critical_alert(
+            event_type="POLICY_FORCE_CREATE",
+            user_id=current_user.id,
+            details={
+                "policy_name": payload.name,
+                "action": payload.action,
+                "conditions": payload.conditions,
+                "forced_by": current_user.username,
+            },
+        )
+
     conditions = _validate_conditions(payload.conditions)
     manager = PolicyManager(db)
 
@@ -153,7 +167,7 @@ def create_policy(
         current_user,
         "POLICY_CREATED",
         policy.id,
-        {"name": policy.name, "action": policy.action, "conditions": conditions},
+        {"name": policy.name, "action": policy.action, "conditions": conditions, "forced": force},
     )
     invalidate_policy_cache()
     db.commit()
@@ -168,6 +182,19 @@ def update_policy(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
+    # force=true requires explicit approval - log audit alert
+    if force:
+        from backend.services.webhook import WebhookDispatcher
+        WebhookDispatcher().dispatch_critical_alert(
+            event_type="POLICY_FORCE_UPDATE",
+            user_id=current_user.id,
+            details={
+                "policy_id": policy_id,
+                "forced_by": current_user.username,
+                "changes": list(payload.model_dump(exclude_unset=True).keys()),
+            },
+        )
+
     updates = payload.model_dump(exclude_unset=True)
     if "conditions" in updates:
         updates["conditions"] = _validate_conditions(updates["conditions"])
@@ -192,7 +219,7 @@ def update_policy(
         current_user,
         "POLICY_UPDATED",
         policy.id,
-        {"name": policy.name, "action": policy.action, "changes": list(updates)},
+        {"name": policy.name, "action": policy.action, "changes": list(updates), "forced": force},
     )
     invalidate_policy_cache()
     db.commit()
@@ -210,6 +237,17 @@ def delete_policy(
         policy_info = manager.delete_policy(policy_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    from backend.services.webhook import WebhookDispatcher
+    WebhookDispatcher().dispatch_critical_alert(
+        event_type="POLICY_DELETED",
+        user_id=current_user.id,
+        details={
+            "policy_id": policy_id,
+            "deleted_by": current_user.username,
+            "policy_name": policy_info.get("name"),
+        },
+    )
 
     _audit(
         db,

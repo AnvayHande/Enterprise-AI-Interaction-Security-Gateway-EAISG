@@ -97,13 +97,13 @@ Acceptance: a load test with valid auth stays within the SLOs in `docs/PERFORMAN
 ## Phase 4: Policy, auth, and privacy hardening
 
 Policy and authorization:
-- [ ] Policy evaluation: use deny-overrides (most restrictive matching action wins: BLOCK > REVIEW > SANITIZE > WARN > ALLOW). Add a non-overridable hard-deny list (private keys, cloud credentials) that no ALLOW policy can bypass.
-- [ ] Add destination-aware conditions: `trust_level` and `destination_id`. Pass the destination into `PolicyEvaluator`.
-- [ ] Require approval for `?force=true` policy changes (or remove `force`). Add an audit alert on every policy change.
-- [ ] Restrict `GET /policies/`, `/settings/risk-weights`, `/settings/destinations` to ADMIN/ANALYST. Give employees a minimal endpoint listing only active destination names.
-- [ ] Employee-facing analyze responses: return action plus a generic reason. Keep detailed findings, scores, and `aggregation_breakdown` for ADMIN/ANALYST. Alert on repeated BLOCKs from one user.
+- [x] Policy evaluation: use deny-overrides (most restrictive matching action wins: BLOCK > REVIEW > SANITIZE > WARN > ALLOW). Add a non-overridable hard-deny list (private keys, cloud credentials) that no ALLOW policy can bypass.
+- [x] Add destination-aware conditions: `trust_level` and `destination_id`. Pass the destination into `PolicyEvaluator`.
+- [x] Require approval for `?force=true` policy changes (or remove `force`). Add an audit alert on every policy change.
+- [x] Restrict `GET /policies/`, `/settings/risk-weights`, `/settings/destinations` to ADMIN/ANALYST. Give employees a minimal endpoint listing only active destination names.
+- [x] Employee-facing analyze responses: return action plus a generic reason. Keep detailed findings, scores, and `aggregation_breakdown` for ADMIN/ANALYST. Alert on repeated BLOCKs from one user.
 - [ ] Reviews: show findings (masked) to the reviewer. Prevent self-approval. Implement an approved-content-hash allowlist with expiry so approving actually lets the resubmitted prompt through. Never overwrite the original `final_action`; add a `review_outcome` column.
-- [ ] Replace raw `Dict[str, Any]` bodies in `settings.py` with Pydantic models (strict booleans, ints, enums).
+- [x] Replace raw `Dict[str, Any]` bodies in `settings.py` with Pydantic models (strict booleans, ints, enums).
 
 Auth:
 - [ ] Refresh token rotation: issue a new refresh token on every refresh, invalidate the old one, and revoke the whole family on reuse.

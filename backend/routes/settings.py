@@ -1,7 +1,8 @@
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from core.cache import get_cached_risk_weights, invalidate_policy_cache
@@ -10,6 +11,62 @@ from database.models import AIDestination, AuditLog, Department, SystemSetting, 
 from database.session import get_db
 from security.auth import get_password_hash
 from security.dependencies import get_current_user, require_role
+
+
+# Pydantic models for request validation
+class DestinationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    provider: str = Field(min_length=1, max_length=100)
+    trust_level: str = Field(default="PUBLIC")
+    fallback_destination_id: Optional[int] = None
+    base_url: Optional[str] = None
+    api_version: Optional[str] = None
+    is_active: bool = True
+
+
+class DestinationUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    provider: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    trust_level: Optional[str] = None
+    fallback_destination_id: Optional[int] = None
+    base_url: Optional[str] = None
+    api_version: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+class UserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=50, pattern=r"^[A-Za-z0-9._-]+$")
+    email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    password: str = Field(min_length=8)
+    role: str = Field(default="EMPLOYEE", pattern=r"^(ADMIN|ANALYST|EMPLOYEE)$")
+    department_id: Optional[int] = None
+
+
+class UserUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: Optional[str] = Field(default=None, min_length=3, max_length=50, pattern=r"^[A-Za-z0-9._-]+$")
+    email: Optional[str] = Field(default=None, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    password: Optional[str] = Field(default=None, min_length=8)
+    role: Optional[str] = Field(default=None, pattern=r"^(ADMIN|ANALYST|EMPLOYEE)$")
+    department_id: Optional[int] = None
+    is_active: Optional[bool] = None
+
+
+class DepartmentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+
+
+class RiskWeightsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    low_risk_threshold: float = Field(ge=0.0, le=1.0)
+    high_risk_threshold: float = Field(ge=0.0, le=1.0)
+    boost_amount: float = Field(default=0.15, ge=0.0, le=1.0)
+    max_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    llm_fail_closed_action: str = Field(default="REVIEW", pattern=r"^(REVIEW|BLOCK)$")
 
 router = APIRouter()
 
@@ -88,44 +145,53 @@ def _would_create_fallback_cycle(db: Session, destination_id: int, new_fallback_
 @router.get("/destinations")
 def list_destinations(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["ADMIN", "ANALYST"])),
 ):
     return db.query(AIDestination).order_by(AIDestination.id.asc()).all()
 
 
+@router.get("/destinations/active")
+def list_active_destination_names(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Minimal endpoint for employees: returns only active destination names."""
+    destinations = (
+        db.query(AIDestination.name, AIDestination.trust_level)
+        .filter(AIDestination.is_active.is_(True))
+        .order_by(AIDestination.name.asc())
+        .all()
+    )
+    return [{"name": d.name, "trust_level": d.trust_level} for d in destinations]
+
+
 @router.post("/destinations", status_code=status.HTTP_201_CREATED)
 def create_destination(
-    payload: Dict[str, Any],
+    payload: DestinationCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
-    name = str(payload.get("name", "")).strip()
-    provider = str(payload.get("provider", "")).strip()
-    trust_level = str(payload.get("trust_level", "PUBLIC")).strip().upper()
+    name = payload.name.strip()
+    provider = payload.provider.strip()
+    trust_level = payload.trust_level.strip().upper()
 
-    if not name or not provider:
-        raise HTTPException(status_code=400, detail="name and provider are required")
     if trust_level not in VALID_TRUST_LEVELS:
         raise HTTPException(status_code=400, detail="Invalid trust_level")
     if db.query(AIDestination).filter(AIDestination.name == name).first():
         raise HTTPException(status_code=400, detail="Destination name already exists")
 
-    fallback_destination_id = payload.get("fallback_destination_id")
-    if fallback_destination_id and not db.get(
-        AIDestination, fallback_destination_id
-    ):
+    fallback_destination_id = payload.fallback_destination_id
+    if fallback_destination_id and not db.get(AIDestination, fallback_destination_id):
         raise HTTPException(status_code=400, detail="Fallback destination not found")
-    # Note: cycle check for create happens after flush when we have the ID.
-    # We'll check after creating the destination object.
 
     destination = AIDestination(
         name=name,
         provider=provider,
         trust_level=trust_level,
         fallback_destination_id=fallback_destination_id,
-        base_url=payload.get("base_url"),
-        api_version=payload.get("api_version"),
-        is_active=bool(payload.get("is_active", True)),
+        base_url=payload.base_url,
+        api_version=payload.api_version,
+        is_active=payload.is_active,
     )
     db.add(destination)
     db.flush()
@@ -149,7 +215,7 @@ def create_destination(
 @router.put("/destinations/{destination_id}")
 def update_destination(
     destination_id: int,
-    payload: Dict[str, Any],
+    payload: DestinationUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
@@ -157,8 +223,10 @@ def update_destination(
     if not destination:
         raise HTTPException(status_code=404, detail="Destination not found")
 
-    if "name" in payload:
-        name = str(payload["name"]).strip()
+    updates = payload.model_dump(exclude_unset=True)
+    
+    if "name" in updates:
+        name = updates["name"].strip()
         if not name:
             raise HTTPException(status_code=400, detail="name cannot be empty")
         duplicate = (
@@ -173,39 +241,39 @@ def update_destination(
             raise HTTPException(status_code=400, detail="Destination name already exists")
         destination.name = name
 
-    if "provider" in payload:
-        provider = str(payload["provider"]).strip()
+    if "provider" in updates:
+        provider = updates["provider"].strip()
         if not provider:
             raise HTTPException(status_code=400, detail="provider cannot be empty")
         destination.provider = provider
 
-    if "trust_level" in payload:
-        trust_level = str(payload["trust_level"]).strip().upper()
+    if "trust_level" in updates:
+        trust_level = updates["trust_level"].strip().upper()
         if trust_level not in VALID_TRUST_LEVELS:
             raise HTTPException(status_code=400, detail="Invalid trust_level")
         destination.trust_level = trust_level
 
-    if "fallback_destination_id" in payload:
-        fallback = payload["fallback_destination_id"]
+    if "fallback_destination_id" in updates:
+        fallback = updates["fallback_destination_id"]
         if fallback and not db.get(AIDestination, fallback):
             raise HTTPException(status_code=400, detail="Fallback destination not found")
         if _would_create_fallback_cycle(db, destination_id, fallback):
             raise HTTPException(status_code=400, detail="Fallback configuration would create a cycle")
         destination.fallback_destination_id = fallback
 
-    if "base_url" in payload:
-        destination.base_url = payload["base_url"]
-    if "api_version" in payload:
-        destination.api_version = payload["api_version"]
-    if "is_active" in payload:
-        destination.is_active = bool(payload["is_active"])
+    if "base_url" in updates:
+        destination.base_url = updates["base_url"]
+    if "api_version" in updates:
+        destination.api_version = updates["api_version"]
+    if "is_active" in updates:
+        destination.is_active = updates["is_active"]
 
     _audit(
         db,
         current_user,
         "DESTINATION_UPDATED",
         destination_id,
-        {"changes": sorted(payload.keys())},
+        {"changes": sorted(updates.keys())},
     )
     db.commit()
     db.refresh(destination)
@@ -270,27 +338,15 @@ def list_users(
 
 @router.post("/users", status_code=status.HTTP_201_CREATED)
 def create_user(
-    payload: Dict[str, Any],
+    payload: UserCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
-    username = str(payload.get("username", "")).strip()
-    email = str(payload.get("email", "")).strip()
-    password = str(payload.get("password", ""))
-    role = str(payload.get("role", "EMPLOYEE")).strip().upper()
-    department_id = payload.get("department_id")
-
-    if not USERNAME_RE.fullmatch(username):
-        raise HTTPException(
-            status_code=400,
-            detail="Username must be 3-50 characters (letters, numbers, . _ -)",
-        )
-    if not EMAIL_RE.fullmatch(email):
-        raise HTTPException(status_code=400, detail="Invalid email address")
-    if role not in VALID_ROLES:
-        raise HTTPException(status_code=400, detail="Invalid role")
-    password = _validate_new_password(password)
-    department = _get_department(db, department_id)
+    username = payload.username.strip()
+    email = payload.email.strip()
+    password = _validate_new_password(payload.password)
+    role = payload.role.strip().upper()
+    department = _get_department(db, payload.department_id)
 
     existing = (
         db.query(User)
@@ -325,7 +381,7 @@ def create_user(
 @router.put("/users/{user_id}")
 def update_user(
     user_id: int,
-    payload: Dict[str, Any],
+    payload: UserUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
@@ -334,17 +390,19 @@ def update_user(
         raise HTTPException(status_code=404, detail="User not found")
 
     if user.id == current_user.id:
-        if "role" in payload and str(payload["role"]).upper() != "ADMIN":
+        if payload.role and payload.role.upper() != "ADMIN":
             raise HTTPException(
                 status_code=400, detail="You cannot remove your own admin role"
             )
-        if "is_active" in payload and not bool(payload["is_active"]):
+        if payload.is_active is not None and not payload.is_active:
             raise HTTPException(
                 status_code=400, detail="You cannot deactivate your own account"
             )
 
-    if "role" in payload:
-        role = str(payload["role"]).strip().upper()
+    updates = payload.model_dump(exclude_unset=True)
+    
+    if "role" in updates:
+        role = updates["role"].strip().upper()
         if role not in VALID_ROLES:
             raise HTTPException(status_code=400, detail="Invalid role")
         if (
@@ -358,12 +416,12 @@ def update_user(
             )
         user.role = role
 
-    if "department_id" in payload:
-        department = _get_department(db, payload["department_id"])
+    if "department_id" in updates:
+        department = _get_department(db, updates["department_id"])
         user.department_id = department.id if department else None
 
-    if "is_active" in payload:
-        is_active = bool(payload["is_active"])
+    if "is_active" in updates:
+        is_active = updates["is_active"]
         if (
             not is_active
             and user.role == "ADMIN"
@@ -375,9 +433,9 @@ def update_user(
             )
         user.is_active = is_active
 
-    if payload.get("password"):
+    if "password" in updates and updates["password"]:
         user.hashed_password = get_password_hash(
-            _validate_new_password(str(payload["password"]))
+            _validate_new_password(updates["password"])
         )
 
     _audit(
@@ -385,7 +443,7 @@ def update_user(
         current_user,
         "USER_UPDATED",
         user_id,
-        {"changes": sorted(payload.keys())},
+        {"changes": sorted(updates.keys())},
     )
     db.commit()
     db.refresh(user)
@@ -443,11 +501,11 @@ def list_departments(
 
 @router.post("/departments", status_code=status.HTTP_201_CREATED)
 def create_department(
-    payload: Dict[str, Any],
+    payload: DepartmentCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
-    name = str(payload.get("name", "")).strip()
+    name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Department name is required")
 
@@ -476,19 +534,21 @@ def create_department(
 @router.get("/risk-weights")
 def read_risk_weights(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["ADMIN", "ANALYST"])),
 ):
     return get_cached_risk_weights(db)
 
 
 @router.put("/risk-weights")
 def update_risk_weights(
-    payload: Dict[str, Any],
+    payload: RiskWeightsUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role(["ADMIN"])),
 ):
+    # Convert Pydantic model to dict for clean_risk_weights
+    payload_dict = payload.model_dump()
     try:
-        clean_values = clean_risk_weights(payload)
+        clean_values = clean_risk_weights(payload_dict)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
