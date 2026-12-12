@@ -393,6 +393,37 @@ def _route_and_analyse_response(
     }
 
 
+def _aggregate_findings(findings: List[Dict[str, Any]], max_findings: int = 100) -> List[Dict[str, Any]]:
+    """Aggregate duplicate findings to cap the number stored/returned."""
+    if len(findings) <= max_findings:
+        return findings
+    
+    # Group by category and detector_source
+    grouped: Dict[tuple, List[Dict[str, Any]]] = {}
+    for f in findings:
+        key = (f.get("category", "UNKNOWN"), f.get("detector_source", "UNKNOWN"))
+        grouped.setdefault(key, []).append(f)
+    
+    aggregated = []
+    for (category, source), group in grouped.items():
+        if len(group) == 1:
+            aggregated.append(group[0])
+        else:
+            # Aggregate duplicates
+            max_conf = max(f.get("confidence", 0) for f in group)
+            aggregated.append({
+                "category": category,
+                "confidence": max_conf,
+                "detector_source": source,
+                "evidence": f"{len(group)} occurrences",
+                "count": len(group),
+            })
+    
+    # Sort by confidence descending and take top max_findings
+    aggregated.sort(key=lambda x: x.get("confidence", 0), reverse=True)
+    return aggregated[:max_findings]
+
+
 def _cached_decision(
     db: Session, user: User, content_hash: str, destination_id: int
 ) -> Optional[DBRequest]:
@@ -457,6 +488,10 @@ def _persist(
         if action == "FAILED"
         else ("PENDING" if action == "APPROVAL_PENDING" else "PROCESSED")
     )
+    # Cap and aggregate findings to prevent DoS
+    MAX_FINDINGS_PER_REQUEST = 100
+    aggregated_findings = _aggregate_findings(findings, MAX_FINDINGS_PER_REQUEST)
+
     db_request = DBRequest(
         user_id=user.id,
         destination_id=destination_id,
@@ -469,7 +504,7 @@ def _persist(
     db.add(db_request)
     db.flush()
 
-    for finding in findings:
+    for finding in aggregated_findings:
         db.add(
             DBFinding(
                 request_id=db_request.id,

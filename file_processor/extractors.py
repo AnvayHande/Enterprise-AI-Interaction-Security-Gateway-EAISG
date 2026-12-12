@@ -2,7 +2,7 @@ import io
 import logging
 import zipfile
 from typing import List, Optional
-from xml.etree import ElementTree as ET
+from defusedxml import ElementTree as ET  # Safe XML parsing
 
 import openpyxl
 import pdfplumber
@@ -14,6 +14,13 @@ logger = logging.getLogger(__name__)
 
 # Remove hard truncation limit - scan in chunks or fail closed
 # MAX_EXTRACTED_CHARS = 500_000  # REMOVED
+
+# Safety limits for extraction
+MAX_UNCOMPRESSED_SIZE = 50_000_000  # 50 MB max uncompressed
+MAX_COMPRESSION_RATIO = 100  # Max 100:1 compression ratio
+MAX_PDF_PAGES = 100  # Max pages to process
+MAX_XLSX_ROWS = 10_000  # Max rows per sheet
+MAX_XLSX_CELLS = 50_000  # Max cells per sheet
 
 # Legacy OLE2 compound-file signature used by .doc, .xls and encrypted
 # Office documents.  These are NOT ZIP packages, so they can never be read
@@ -34,16 +41,6 @@ _WORD_REL_SUFFIXES = (
     "/endnotes",
     "/comments",
 )
-
-# Legacy OLE2 compound-file signature used by .doc, .xls and encrypted
-# Office documents.  These are NOT ZIP packages, so they can never be read
-# by python-docx / openpyxl.
-_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-
-# Relationship type suffixes for the main document part.  Word can emit the
-# transitional ("schemas.openxmlformats.org") or Strict ("purl.oclc.org")
-# variant; we accept both.
-_MAIN_DOC_REL_SUFFIXES = ("/officeDocument",)
 
 
 def _localname(tag: str) -> str:
@@ -204,6 +201,23 @@ def _extract_docx_text(file_content: bytes, filename: str) -> str:
 
     try:
         with zipfile.ZipFile(io.BytesIO(file_content)) as zf:
+            # ZIP safety: check compression ratio and uncompressed size
+            total_uncompressed = 0
+            for info in zf.infolist():
+                total_uncompressed += info.file_size
+                if info.file_size > 0 and info.compress_size > 0:
+                    ratio = info.file_size / info.compress_size
+                    if ratio > MAX_COMPRESSION_RATIO:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Compression ratio {ratio:.1f}:1 exceeds maximum {MAX_COMPRESSION_RATIO}:1"
+                        )
+            if total_uncompressed > MAX_UNCOMPRESSED_SIZE:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Uncompressed size {total_uncompressed} bytes exceeds maximum {MAX_UNCOMPRESSED_SIZE}"
+                )
+            
             names = zf.namelist()
             parts = _find_all_word_parts(zf, names)
             if not parts:
@@ -261,9 +275,19 @@ def _extract_xlsx_text(file_content: bytes) -> str:
         for sheet in workbook.worksheets:
             # Check if sheet is hidden (0=visible, 1=hidden, 2=very hidden)
             # We still extract from hidden sheets for security scanning
+            row_count = 0
+            cell_count = 0
             for row in sheet.iter_rows(values_only=False):  # Need cell objects for comments
+                row_count += 1
+                if row_count > MAX_XLSX_ROWS:
+                    logger.warning(f"Sheet '{sheet.title}' exceeds max rows ({MAX_XLSX_ROWS}), stopping early")
+                    break
                 row_texts = []
                 for cell in row:
+                    cell_count += 1
+                    if cell_count > MAX_XLSX_CELLS:
+                        logger.warning(f"Sheet '{sheet.title}' exceeds max cells ({MAX_XLSX_CELLS}), stopping early")
+                        break
                     if cell.value is not None:
                         row_texts.append(str(cell.value))
                     # Also extract cell comments
@@ -299,6 +323,10 @@ def _extract_pdf_text(file_content: bytes) -> str:
         unreadable_pages = 0
         with pdfplumber.open(io.BytesIO(file_content)) as pdf:
             for i, page in enumerate(pdf.pages):
+                if i >= MAX_PDF_PAGES:
+                    logger.warning(f"PDF exceeds max pages ({MAX_PDF_PAGES}), stopping early")
+                    text_parts.append(f"\n[WARNING: PDF has more than {MAX_PDF_PAGES} pages, only first {MAX_PDF_PAGES} processed]")
+                    break
                 page_text = page.extract_text()
                 if page_text:
                     text_parts.append(page_text)

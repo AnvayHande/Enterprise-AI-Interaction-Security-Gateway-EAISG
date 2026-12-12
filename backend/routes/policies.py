@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from core.cache import get_cached_policies, invalidate_policy_cache
 from database.models import AuditLog, Policy, User
 from database.session import get_db
 from policy_engine.manager import PolicyConflictError, PolicyManager
@@ -120,7 +121,7 @@ def list_policies(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return db.query(Policy).order_by(Policy.priority.asc()).all()
+    return get_cached_policies(db)
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
@@ -154,6 +155,7 @@ def create_policy(
         policy.id,
         {"name": policy.name, "action": policy.action, "conditions": conditions},
     )
+    invalidate_policy_cache()
     db.commit()
     return policy
 
@@ -192,6 +194,7 @@ def update_policy(
         policy.id,
         {"name": policy.name, "action": policy.action, "changes": list(updates)},
     )
+    invalidate_policy_cache()
     db.commit()
     return policy
 
@@ -215,5 +218,6 @@ def delete_policy(
         policy_id,
         policy_info,
     )
+    invalidate_policy_cache()
     db.commit()
     return {"status": "success", "message": "Policy deleted"}

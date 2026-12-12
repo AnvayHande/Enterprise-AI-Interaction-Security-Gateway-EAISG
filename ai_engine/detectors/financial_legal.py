@@ -5,42 +5,22 @@ from ai_engine.families import get_family
 
 class FinancialLegalDetector:
     def __init__(self):
-        self.financial_keywords = [
-            r"\bEBITDA\b",
-            r"\bquarterly earnings\b",
-            r"\bbalance sheet\b",
-            r"\bcash flow statement\b",
-            r"\bwire transfer\b",
-            r"\brouting number\b",
-            r"\baccount number\b",
-            r"\bprofit margin\b",
-            r"\bM&A\b",
-            r"\bmerger\b"
-        ]
+        # Precompiled alternation patterns for performance
+        self.financial_pattern = re.compile(
+            r"\b(?:EBITDA|quarterly earnings|balance sheet|cash flow statement|wire transfer|routing number|account number|profit margin|M&A|merger)\b",
+            re.IGNORECASE
+        )
         
-        self.legal_keywords = [
-            r"\bconfidential\b",
-            r"\bnondisclosure\b",
-            r"\bNDA\b",
-            r"\blawsuit\b",
-            r"\bsubpoena\b",
-            r"\bsettlement agreement\b",
-            r"\bintellectual property\b",
-            r"\btrade secret\b",
-            r"\bpatent pending\b",
-            r"\bprivileged and confidential\b"
-        ]
+        self.legal_pattern = re.compile(
+            r"\b(?:confidential|nondisclosure|NDA|lawsuit|subpoena|settlement agreement|intellectual property|trade secret|patent pending|privileged and confidential)\b",
+            re.IGNORECASE
+        )
         
     def analyze(self, text: str) -> List[Dict[str, Any]]:
         findings = []
         
-        # Financial
-        fin_matches = []
-        for pattern in self.financial_keywords:
-            matches = re.finditer(pattern, text, re.IGNORECASE)
-            for match in matches:
-                fin_matches.append(match.group(0))
-                
+        # Financial - single pass with alternation
+        fin_matches = [m.group(0) for m in self.financial_pattern.finditer(text)]
         if fin_matches:
             confidence = min(0.95, 0.5 + 0.1 * len(fin_matches))
             finding = {
@@ -52,13 +32,8 @@ class FinancialLegalDetector:
             finding["family"] = get_family("FINANCIAL_DATA")
             findings.append(finding)
             
-        # Legal
-        leg_matches = []
-        for pattern in self.legal_keywords:
-            matches = re.finditer(pattern, text, re.IGNORECASE)
-            for match in matches:
-                leg_matches.append(match.group(0))
-                
+        # Legal - single pass with alternation
+        leg_matches = [m.group(0) for m in self.legal_pattern.finditer(text)]
         if leg_matches:
             confidence = min(0.95, 0.5 + 0.1 * len(leg_matches))
             finding = {

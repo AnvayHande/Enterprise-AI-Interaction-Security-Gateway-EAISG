@@ -78,11 +78,11 @@ Acceptance: new unit tests for each bypass (spaced-out key, zero-width character
 - [x] Stop blocking the event loop: make analyze endpoints plain `def` (FastAPI runs them in a threadpool) and implement the rate limiter as a dependency, or wrap blocking calls in `run_in_threadpool`. `analyze_file` must not run blocking extraction/scanning inside `async def`.
 - [x] Run cheap detectors first (regex/secrets). If a hard-block category matches with high confidence, skip Presidio and ML.
 - [x] Load Presidio lazily and consider `en_core_web_md`/`sm`; disable unused spaCy pipes; chunk very long text.
-- [ ] Merge keyword lists in `financial_legal.py` into one precompiled alternation. Precompile everything in `source_code.py`.
-- [ ] ZIP and XML safety in `extractors.py`: use `defusedxml`; cap total uncompressed size and compression ratio; cap PDF pages and XLSX rows/cells; stop extraction early at the limit.
-- [ ] Cap findings stored and returned per request (aggregate duplicates, for example "37 emails").
-- [ ] Cache policy list and risk weights with a short TTL (5-10s), invalidated on admin changes.
-- [ ] Add DB indexes: `requests.created_at`, `requests.final_action`, `findings.category`, `audit_logs.created_at`. Add an Alembic migration.
+- [x] Merge keyword lists in `financial_legal.py` into one precompiled alternation. Precompile everything in `source_code.py`.
+- [x] ZIP and XML safety in `extractors.py`: use `defusedxml`; cap total uncompressed size and compression ratio; cap PDF pages and XLSX rows/cells; stop extraction early at the limit.
+- [x] Cap findings stored and returned per request (aggregate duplicates, for example "37 emails").
+- [x] Cache policy list and risk weights with a short TTL (5-10s), invalidated on admin changes.
+- [x] Add DB indexes: `requests.created_at`, `requests.final_action`, `findings.category`, `audit_logs.created_at`. Add an Alembic migration.
 - [ ] Configure SQLAlchemy pool (`pool_size`, `max_overflow`, `pool_recycle`) for Postgres.
 - [ ] Combine dashboard overview queries and cache for a few seconds.
 - [ ] Metrics middleware: use the route template (`request.scope["route"].path`) as the label, not the raw path, to avoid unbounded Prometheus cardinality.

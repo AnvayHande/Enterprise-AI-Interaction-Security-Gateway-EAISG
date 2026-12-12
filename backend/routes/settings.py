@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from core.cache import get_cached_risk_weights, invalidate_policy_cache
 from core.risk_settings import clean_risk_weights, get_risk_weights
 from database.models import AIDestination, AuditLog, Department, SystemSetting, User, Session as DBSession
 from database.session import get_db
@@ -477,7 +478,7 @@ def read_risk_weights(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return get_risk_weights(db)
+    return get_cached_risk_weights(db)
 
 
 @router.put("/risk-weights")
@@ -507,5 +508,6 @@ def update_risk_weights(
         "risk_weights",
         clean_values,
     )
+    invalidate_policy_cache()
     db.commit()
     return clean_values

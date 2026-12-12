@@ -8,6 +8,10 @@ from cachetools import TTLCache
 # In a real environment, this should wrap Redis operations.
 _local_cache = TTLCache(maxsize=10000, ttl=3600)
 
+# Short TTL caches for frequently changing admin data
+_policy_cache = TTLCache(maxsize=100, ttl=10)  # 10 seconds
+_risk_weights_cache = TTLCache(maxsize=100, ttl=10)  # 10 seconds
+
 def serialize_for_cache(obj):
     if hasattr(obj, '__table__'): # Identifies a SQLAlchemy model
         return f"{obj.__class__.__name__}:{getattr(obj, 'id', None)}"
@@ -45,3 +49,31 @@ def cached(prefix: str, ttl_seconds: int = 3600):
             return result
         return sync_wrapper
     return decorator
+
+
+def invalidate_policy_cache():
+    """Invalidate policy and risk weights caches on admin changes."""
+    _policy_cache.clear()
+    _risk_weights_cache.clear()
+
+
+def get_cached_policies(db, cache_key: str = "all_policies"):
+    """Get policies with short TTL caching."""
+    if cache_key in _policy_cache:
+        return _policy_cache[cache_key]
+    
+    from database.models import Policy
+    policies = db.query(Policy).order_by(Policy.priority.asc()).all()
+    _policy_cache[cache_key] = policies
+    return policies
+
+
+def get_cached_risk_weights(db, cache_key: str = "risk_weights"):
+    """Get risk weights with short TTL caching."""
+    if cache_key in _risk_weights_cache:
+        return _risk_weights_cache[cache_key]
+    
+    from core.risk_settings import get_risk_weights
+    weights = get_risk_weights(db)
+    _risk_weights_cache[cache_key] = weights
+    return weights
